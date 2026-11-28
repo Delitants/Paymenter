@@ -23,6 +23,7 @@ class AdminServiceCredentialsTest extends TestCase
 
     private function fixture(array $permissions = ['admin.services.viewAny', 'admin.services.view', 'admin.services.update']): array
     {
+        $this->withoutVite();
         Bus::fake();
         Mail::fake();
         Http::preventStrayRequests();
@@ -55,6 +56,17 @@ class AdminServiceCredentialsTest extends TestCase
         Mail::assertNothingOutgoing();
         Bus::assertNothingDispatched();
         $this->assertDatabaseCount('gateway_payment_attempts', 0);
+    }
+
+    public function test_credentials_show_all_saved_ipv6_addresses_for_admin_and_owner(): void
+    {
+        [$service, , , $owner] = $this->fixture();
+        $service->properties()->create(['key' => 'assigned_ipv6_list', 'value' => '2001:db8::123,2001:db8::124']);
+        $this->get('/admin/services/services/' . $service->id . '/credentials')->assertOk()
+            ->assertSee('IPv6 addresses')->assertSee('2001:db8::123,2001:db8::124');
+        $this->actingAs($owner)->withSession($this->loginUser($owner));
+        $this->get('/services/' . $service->id . '/credentials')->assertOk()
+            ->assertSee('IPv6 addresses')->assertSee('2001:db8::123,2001:db8::124');
     }
 
     public static function insufficientPermissions(): array

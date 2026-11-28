@@ -20,6 +20,7 @@ class SavedServiceCredentials
             'assigned_ipv4_list' => $properties['assigned_ipv4_list'] ?? null,
             'assigned_ipv4_private' => $properties['assigned_ipv4_private'] ?? null,
             'assigned_ipv6' => $properties['assigned_ipv6'] ?? null,
+            'assigned_ipv6_list' => ($properties['assigned_ipv6_list'] ?? '') !== '' ? $properties['assigned_ipv6_list'] : null,
             'proxmox_vm_id' => $properties['proxmox_vm_id'] ?? null,
             'proxmox_node' => $properties['proxmox_node'] ?? null,
         ], fn ($value) => $value !== null);
