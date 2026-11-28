@@ -188,6 +188,14 @@ class FinancialTest extends TestCase
         for ($i = 0; $i < 2; $i++) {
             (new FinancialImporter)->import($snapshot, $context);
         }
+        [$refreshed, $refreshContext] = $this->fixture([
+            'company_profiles' => $snapshot->rows('company_profiles'),
+            'payments' => $snapshot->rows('payments'),
+            'invoices' => [array_reverse($snapshot->rows('invoices')[0], preserve_keys: true)],
+            'invoiceitem_payments' => $snapshot->rows('invoiceitem_payments'),
+        ]);
+        (new FinancialImporter)->import($refreshed, $refreshContext);
+
         $invoice = Invoice::sole();
         $this->assertSame('paid', $invoice->status);
         $this->assertSame('I-51', $invoice->number);

@@ -16,14 +16,18 @@ final class FinancialImporter
         }
 
         return DB::transaction(function () use ($snapshot, $context) {
+            $accounts = [];
+            $owners = [];
             foreach (FinancialRows::archives($snapshot) as [$table, $id, $account, $row]) {
-                if ($account !== null && !$context->mappedId('accounts', (string) $account)) {
+                if ($account !== null && !($accounts[$account] ??= $context->mappedId('accounts', (string) $account))) {
                     throw new RuntimeException('Financial archive account was not imported');
                 }
                 $context->archive($table, $id, $row, $account);
             }
             foreach (FinancialRows::records($snapshot) as $record) {
-                $owner = DB::table('billmanager_accounts')->where('id', $context->mappedId('accounts', (string) $record['source_account_id']))->value('owner_user_id');
+                $account = $record['source_account_id'];
+                $accountId = $accounts[$account] ??= $context->mappedId('accounts', (string) $account);
+                $owner = $owners[$account] ??= DB::table('billmanager_accounts')->where('id', $accountId)->value('owner_user_id');
                 if (!$owner) {
                     throw new RuntimeException('Financial record account has no imported owner');
                 }

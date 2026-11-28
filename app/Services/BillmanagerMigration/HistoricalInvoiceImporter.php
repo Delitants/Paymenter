@@ -103,7 +103,12 @@ final class HistoricalInvoiceImporter
             if ($mapped) {
                 $mapping = DB::table('billmanager_mappings')->where(['source_host' => $context->sourceHost, 'source_table' => 'invoices', 'source_id' => $invoice['id']])->sole();
                 $original = BillmanagerRecord::where(['import_id' => $mapping->import_id, 'source_table' => 'invoices', 'source_id' => $invoice['id']])->sole();
-                if ($original->payload !== $invoice) {
+                $archivedInvoice = $original->payload;
+                if (is_array($archivedInvoice)) {
+                    ksort($archivedInvoice);
+                    ksort($invoice);
+                }
+                if ($archivedInvoice !== $invoice) {
                     throw new RuntimeException('Mapped historical invoice changed; reconciliation required');
                 }
                 $native = DB::table('invoices')->where('id', $mapped)->sole();
