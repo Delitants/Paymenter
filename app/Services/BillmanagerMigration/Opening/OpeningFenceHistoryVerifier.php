@@ -27,7 +27,6 @@ final class OpeningFenceHistoryVerifier
     public function verifyHistory(array $historyRef, ControlProofGraph $graph, string $trustPath): array
     {
         $index = self::decodeIndex($graph->read($historyRef, 'history')['bytes']);
-        ProofSchema::leaseHistory($index);
         $trustFile = PrivateProofFile::read($trustPath, 0);
         $trust = StrictProofJson::decode($trustFile['bytes']);
         $samePrefix = $trustFile['sha256'] === $this->trustHash;
@@ -144,7 +143,6 @@ final class OpeningFenceHistoryVerifier
         }
 
         $index = self::decodeIndex($file['bytes']);
-        ProofSchema::leaseHistory($index);
         if (!$graph->permitsOriginalReuse($verifiedOriginals, $reference['path'], $file)
             || count($index['leases']) > count($verified['entries'])) {
             return null;
@@ -189,17 +187,21 @@ final class OpeningFenceHistoryVerifier
         return $lengths;
     }
 
-    private static function decodeIndex(string $bytes): array
+    /** Decode and validate a lease history index. */
+    public static function decodeIndex(string $bytes): array
     {
-        $index = json_decode($bytes);
+        $object = json_decode($bytes);
         // A round trip of an object cannot reproduce duplicate keys. The lease
         // schema still checks each field and noncanonical JSON uses the strict parser.
-        if ($index instanceof \stdClass && is_array($index->leases ?? null) &&
-            json_encode($index, JSON_UNESCAPED_SLASHES) === trim($bytes, " \t\n\r")) {
-            return json_decode($bytes, true, 512, JSON_THROW_ON_ERROR);
+        if ($object instanceof \stdClass && is_array($object->leases ?? null) &&
+            json_encode($object, JSON_UNESCAPED_SLASHES) === trim($bytes, " \t\n\r")) {
+            $index = json_decode($bytes, true, 512, JSON_THROW_ON_ERROR);
+        } else {
+            $index = StrictProofJson::decode($bytes);
         }
+        ProofSchema::leaseHistory($index);
 
-        return StrictProofJson::decode($bytes);
+        return $index;
     }
 
     public static function assertRecordedHead(array $history, string $payloadBytes, array $signature): void

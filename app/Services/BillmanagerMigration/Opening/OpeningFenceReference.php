@@ -30,8 +30,7 @@ final class OpeningFenceReference
             }
             $graph->read($record[$name], $name === 'history' ? 'history' : 'control', [$index]);
         }
-        $history = StrictProofJson::decode($graph->read($record['history'], 'history', [$index])['bytes']);
-        ProofSchema::leaseHistory($history);
+        $history = OpeningFenceHistoryVerifier::decodeIndex($graph->read($record['history'], 'history', [$index])['bytes']);
         $head = $history['leases'][array_key_last($history['leases'])];
         if ($head['payload'] !== $record['payload'] || $head['signature'] !== $record['signature']) {
             throw new RuntimeException('Current pointer does not select its exact history head.');
