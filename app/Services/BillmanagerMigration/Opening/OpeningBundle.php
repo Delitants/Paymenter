@@ -74,7 +74,8 @@ final class OpeningBundle
         ProofSchema::keys($data['references'], $required);
         $bundle = new self($data, $file['sha256'], $bundlePath, $file['device'], $file['inode']);
         $graph = new ControlProofGraph;
-        foreach ($required as $name) {
+        // snapshot() verifies both of these original files before use.
+        foreach (array_diff($required, ['snapshot', 'snapshot_checksum']) as $name) {
             $kind = $bundle->controlKind($name);
             if ($kind !== null) {
                 $graph->read($bundle->referenceRecord($name), $kind);
@@ -101,7 +102,7 @@ final class OpeningBundle
         if (!$activity && $localCapture->modify('-2 years')->format('Y-m-d H:i:s') !== $data['activation_cutoff']) {
             throw new RuntimeException('Activation must use the frozen rolling two-year cutoff.');
         }
-        $bundle->context();
+        $bundle->contextForSnapshot($snapshot);
         $bundle->policy();
 
         return $bundle;
@@ -232,9 +233,22 @@ final class OpeningBundle
         return $snapshot;
     }
 
+    /** @return array{Snapshot, ImportContext} */
+    public function snapshotAndContext(): array
+    {
+        $snapshot = $this->snapshot();
+
+        return [$snapshot, $this->contextForSnapshot($snapshot)];
+    }
+
     public function context(): ImportContext
     {
-        $row = DB::table('billmanager_imports')->where(['source_host' => $this->data['source_identity'], 'snapshot_sha256' => $this->snapshot()->checksum()])->sole();
+        return $this->contextForSnapshot($this->snapshot());
+    }
+
+    private function contextForSnapshot(Snapshot $snapshot): ImportContext
+    {
+        $row = DB::table('billmanager_imports')->where(['source_host' => $this->data['source_identity'], 'snapshot_sha256' => $snapshot->checksum()])->sole();
         if ($row->id !== $this->data['import_id']) {
             throw new RuntimeException('The exact selected financial import changed.');
         }

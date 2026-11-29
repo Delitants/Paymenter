@@ -307,7 +307,7 @@ final class InactiveOpeningAuthority implements OpeningAuthority
         }
     }
 
-    private function assertFinancialApprovalCurrent(OpeningEvidence $evidence): void
+    private function assertFinancialApprovalCurrent(OpeningEvidence $evidence, ?string $verifiedSnapshotHash = null): void
     {
         $current = PrivateProofFile::read($this->approvalPath, 0);
         foreach (['sha256', 'device', 'inode'] as $key) {
@@ -321,7 +321,7 @@ final class InactiveOpeningAuthority implements OpeningAuthority
             throw new RuntimeException('Opening bundle and human approval versions differ.');
         }
         if ($approval['bundle_sha256'] !== $this->bundle->digest() || $approval['capabilities'] !== ['inactive_opening'] || $approval['status'] !== 'approved' || $evidence->active ||
-            $evidence->grantHash !== $current['sha256'] || $evidence->snapshotHash !== $this->bundle->snapshot()->checksum() || $evidence->policyHash !== $data['policy_sha256']) {
+            $evidence->grantHash !== $current['sha256'] || $evidence->snapshotHash !== ($verifiedSnapshotHash ?? $this->bundle->snapshot()->checksum()) || $evidence->policyHash !== $data['policy_sha256']) {
             throw new RuntimeException('An external exact inactive opening approval is required.');
         }
         foreach (['release_sha256', 'target_identity', 'baseline_sql_sha256', 'freeze_id', 'freeze_receipt_sha256', $this->bundle->eligibilityCutoffField(), 'activation_cutoff', 'policy_sha256', 'scope_fingerprint'] as $key) {
@@ -447,9 +447,12 @@ final class InactiveOpeningAuthority implements OpeningAuthority
             return;
         }
         ReleaseVerifier::assertConfiguration($this->acceptedRelease());
-        $this->assertAccountFacts($evidence, $this->accountVerification['lineage']['source_facts']);
+        $sourceFacts = $this->accountVerification['lineage']['source_facts'];
+        $this->assertAccountFacts($evidence, $sourceFacts);
         $this->assertFenceCurrent();
-        $this->assertFinancialApprovalCurrent($evidence);
+        // This permit is bound to the transaction that already read the snapshot.
+        // The final commit checks reread both the snapshot and its checksum file.
+        $this->assertFinancialApprovalCurrent($evidence, $sourceFacts['snapshot_sha256']);
     }
 
     public function assertPermitScope(HeldOpeningPermit $permit, OpeningEvidence $evidence, string $token): void

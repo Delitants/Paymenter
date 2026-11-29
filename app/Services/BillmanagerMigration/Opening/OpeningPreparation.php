@@ -59,10 +59,9 @@ final class OpeningPreparation
 
             return $report;
         }
-        $snapshot = $bundle->snapshot();
-        $activity = $snapshot->hasActivityScope();
         $policy = $bundle->policy();
-        $context = $bundle->context();
+        [$snapshot, $context] = $bundle->snapshotAndContext();
+        $activity = $snapshot->hasActivityScope();
         $preview = $this->balancePreview->prepare($snapshot, $context, $data['activation_cutoff'], 'preserve');
         $populationBytes = PrivateProofFile::read($bundle->reference('population_review'), 0)['bytes'];
         $population = StrictProofJson::decode($populationBytes);

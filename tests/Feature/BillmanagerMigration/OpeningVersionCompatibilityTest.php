@@ -13,6 +13,7 @@ use App\Services\BillmanagerMigration\Opening\OpeningTargetState;
 use Illuminate\Database\Events\QueryExecuted;
 use Illuminate\Database\Events\TransactionCommitted;
 use Illuminate\Support\Facades\DB;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\Group;
 use RuntimeException;
 use Tests\Concerns\UsesCommittedDatabase;
@@ -159,7 +160,10 @@ class OpeningVersionCompatibilityTest extends TestCase
     {
         $fixture = MigrationFixture::input();
         $bundle = OpeningBundle::load($fixture['path']);
-        self::assertSame($bundle->snapshot(), OpeningBundle::load($fixture['path'])->snapshot());
+        [$snapshot, $context] = $bundle->snapshotAndContext();
+        self::assertSame($snapshot, OpeningBundle::load($fixture['path'])->snapshot());
+        self::assertSame($bundle->data()['import_id'], $context->importId);
+        self::assertSame($snapshot->sourceHost(), $context->sourceHost);
 
         foreach (['snapshot', 'snapshot_checksum'] as $name) {
             $path = $bundle->reference($name);
@@ -167,6 +171,7 @@ class OpeningVersionCompatibilityTest extends TestCase
             try {
                 ProofFactory::write($path, $original . ' ');
                 $this->denied(fn () => $bundle->snapshot());
+                $this->denied(fn () => $bundle->snapshotAndContext());
             } finally {
                 ProofFactory::write($path, $original);
             }
@@ -174,10 +179,20 @@ class OpeningVersionCompatibilityTest extends TestCase
         self::assertSame($bundle->snapshot(), OpeningBundle::load($fixture['path'])->snapshot());
     }
 
-    public function test_activity_rejects_changed_preparation_after_receipt_insert(): void
+    public static function changedSourceProofs(): array
+    {
+        return [
+            'preparation' => ['preparation', 'Opening evidence bytes changed.'],
+            'snapshot' => ['snapshot', 'Opening evidence bytes changed.'],
+            'checksum' => ['snapshot_checksum', 'Opening snapshot checksum changed.'],
+        ];
+    }
+
+    #[DataProvider('changedSourceProofs')]
+    public function test_activity_rejects_changed_source_proof_after_receipt_insert(string $reference, string $message): void
     {
         $p = CaptureProofFixture::ready(['activity_cutoff' => '2022-01-01 00:00:00', 'tables' => MigrationFixture::olderService(), 'inventory_version' => 2]);
-        $path = $p['bundle']->reference('preparation');
+        $path = $p['bundle']->reference($reference);
         $original = file_get_contents($path);
         $changed = false;
         DB::listen(static function (QueryExecuted $event) use ($path, $original, &$changed) {
@@ -188,9 +203,9 @@ class OpeningVersionCompatibilityTest extends TestCase
         });
         try {
             (new OpeningBatchOperator)->apply($p['bundle'], $p['approval_path'], $p['signature_path']);
-            self::fail('The batch committed after its source preparation changed.');
+            self::fail('The batch committed after its source proof changed.');
         } catch (RuntimeException $error) {
-            self::assertSame('Opening evidence bytes changed.', $error->getMessage());
+            self::assertSame($message, $error->getMessage());
         } finally {
             ProofFactory::write($path, $original);
         }
