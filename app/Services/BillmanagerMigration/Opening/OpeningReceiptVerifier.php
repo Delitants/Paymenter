@@ -62,7 +62,7 @@ final class OpeningReceiptVerifier
         return self::verifyRows($bundle, $batch, $state, $authority->captureForReceipt($bundle, $state, $evidence));
     }
 
-    /** @param array{lineage:array, originals:ControlProofGraph}|null $capture */
+    /** @param array{lineage:array, originals:ControlProofGraph, live_history:array, live_originals:ControlProofGraph}|null $capture */
     private static function verifyRows(OpeningBundle $bundle, AccountOpeningBatch $batch, ?OpeningTargetState $state, ?array $capture): array
     {
         self::assertBatch($bundle, $batch);
@@ -95,6 +95,7 @@ final class OpeningReceiptVerifier
         $batchRaw = (array) DB::table('account_opening_batches')->where('id', $batch->id)->sole();
         $rows = [['batch_row' => $batchRaw, 'receipt_row' => null, 'wallet_row' => null, 'credit_before' => null, 'credit_after' => null, 'attempts' => $attempts, 'batch_attempts' => (new OpeningAttemptJournal($batch->grant_sha256))->batchAttempts($bundle)]];
         $usedAttempts = [];
+        $verifiedPrefixLength = 0;
         foreach ($receipts as $receipt) {
             $raw = (array) DB::table('account_opening_receipts')->where('id', $receipt->id)->sole();
             if ($raw !== $receipt->getRawOriginal() || OpeningBatchStore::receiptHash($raw) !== $receipt->receipt_sha256) {
@@ -139,7 +140,8 @@ final class OpeningReceiptVerifier
             }
             $fence = $lineage === null
                 ? self::historicalFence($bundle, $delta['fence_proof'])
-                : self::historicalFenceV2($delta['fence_proof'], $lineage, clone $recordedOriginals, $trustPath, $historyVerifier);
+                : self::historicalFenceV2($delta['fence_proof'], $lineage, clone $recordedOriginals, $trustPath,
+                    $historyVerifier, $capture, $verifiedPrefixLength);
             $row = ['batch_row' => $batchRaw, 'receipt_row' => $raw, 'wallet_row' => $delta['wallet_row'], 'credit_before' => $delta['credit_before'], 'credit_after' => $delta['credit_after'], 'attempts' => $attempts, 'fence' => $fence];
             if ($bundle->usesCaptureLineage()) {
                 $created = \DateTimeImmutable::createFromFormat('!Y-m-d H:i:s', $raw['created_at'], new \DateTimeZone('UTC'));
@@ -152,6 +154,14 @@ final class OpeningReceiptVerifier
         }
         if ($lineage !== null) {
             $recordedOriginals->assertUnchanged();
+            if ($verifiedPrefixLength > 0) {
+                $originalPaths = [];
+                foreach (array_slice($capture['live_history']['entries'], 0, $verifiedPrefixLength) as $entry) {
+                    $originalPaths[$entry['payload_ref']['path']] = true;
+                    $originalPaths[$entry['signature_ref']['path']] = true;
+                }
+                $capture['live_originals']->assertUnchanged(array_keys($originalPaths));
+            }
             if (PrivateProofFile::fingerprint($trustPath, 0)['sha256'] !== $lineage['trust_sha256']) {
                 throw new RuntimeException('Opening trust changed during receipt verification.');
             }
@@ -190,7 +200,8 @@ final class OpeningReceiptVerifier
         return $fence;
     }
 
-    private static function historicalFenceV2(array $proof, array $lineage, ControlProofGraph $graph, string $trustPath, OpeningFenceHistoryVerifier $verifier): array
+    private static function historicalFenceV2(array $proof, array $lineage, ControlProofGraph $graph, string $trustPath,
+        OpeningFenceHistoryVerifier $verifier, ?array $capture, int &$verifiedPrefixLength): array
     {
         ProofSchema::keys($proof, ['schema_version', 'payload_b64', 'signature', 'history']);
         if ($proof['schema_version'] !== 2 || !is_string($proof['payload_b64']) || strlen($proof['payload_b64']) > 87384 || !is_array($proof['signature']) || !is_array($proof['history'])) {
@@ -200,7 +211,18 @@ final class OpeningReceiptVerifier
         if ($bytes === false || strlen($bytes) > 65536 || base64_encode($bytes) !== $proof['payload_b64']) {
             throw new RuntimeException('Recorded v2 fence bytes are invalid.');
         }
-        $history = $verifier->verifyHistory($proof['history'], $graph, $trustPath);
+        $history = null;
+        if ($capture !== null) {
+            $history = OpeningFenceHistoryVerifier::readVerifiedPrefix($proof['history'], $graph,
+                $capture['live_history'], $capture['live_originals']);
+            if ($history !== null) {
+                if (PrivateProofFile::fingerprint($trustPath, 0)['sha256'] !== $lineage['trust_sha256']) {
+                    throw new RuntimeException('Opening trust changed during receipt verification.');
+                }
+                $verifiedPrefixLength = max($verifiedPrefixLength, count($history['entries']));
+            }
+        }
+        $history ??= $verifier->verifyHistory($proof['history'], $graph, $trustPath);
         OpeningFenceHistoryVerifier::assertPrefix($lineage['preparation_history'], $history);
         $first = $history['entries'][count($lineage['preparation_history']['entries'])] ?? null;
         if ($first === null) {

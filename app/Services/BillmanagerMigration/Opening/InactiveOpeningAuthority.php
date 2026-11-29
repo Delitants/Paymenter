@@ -211,6 +211,8 @@ final class InactiveOpeningAuthority implements OpeningAuthority
         $this->lastHistory = $history;
         $this->lastFence = $lease;
         $this->lastFenceProof = ['schema_version' => 2, 'payload_b64' => base64_encode($head['payload_bytes']), 'signature' => $head['signature'], 'history' => $reference['history']];
+        $verification['live_history'] = $history;
+        $verification['live_originals'] = $graph;
 
         return $verification;
     }
@@ -262,7 +264,7 @@ final class InactiveOpeningAuthority implements OpeningAuthority
         $this->verifyApproval($evidence);
     }
 
-    /** @return array{lineage:array, originals:ControlProofGraph}|null */
+    /** @return array{lineage:array, originals:ControlProofGraph, live_history:array, live_originals:ControlProofGraph}|null */
     public function captureForReceipt(OpeningBundle $bundle, ?OpeningTargetState $state, OpeningEvidence $evidence): ?array
     {
         $this->assertScope($evidence);
@@ -274,7 +276,7 @@ final class InactiveOpeningAuthority implements OpeningAuthority
         return $this->accountVerification;
     }
 
-    /** @return array{lineage:array, originals:ControlProofGraph}|null */
+    /** @return array{lineage:array, originals:ControlProofGraph, live_history:array, live_originals:ControlProofGraph}|null */
     private function verifyApproval(OpeningEvidence $evidence): ?array
     {
         $this->assertAcceptedRelease();

@@ -64,9 +64,22 @@ final class ControlProofGraph
         return ['bytes' => $this->bytes, 'documents' => count($this->documents)];
     }
 
-    public function assertUnchanged(): void
+    /** A verified graph may include more files than this reference uses. */
+    public function permitsOriginalReuse(self $verified, string $path, array $file): bool
     {
-        foreach ($this->paths as $path => $original) {
+        $identity = $file['device'] . ':' . $file['inode'];
+        $facts = ['sha256' => $file['sha256'], 'device' => $file['device'], 'inode' => $file['inode']];
+
+        return $this->bytes + $verified->bytes <= self::TOTAL_BYTES
+            && ($verified->documents[$identity] ?? $facts) === $facts
+            && ($verified->paths[$path] ?? $facts) === $facts;
+    }
+
+    /** @param list<string>|null $paths */
+    public function assertUnchanged(?array $paths = null): void
+    {
+        foreach ($paths ?? array_keys($this->paths) as $path) {
+            $original = $this->paths[$path] ?? throw new RuntimeException('Original control proof was not verified.');
             $current = PrivateProofFile::fingerprint($path, 0, $this->limits[$path]);
             if ($current !== $original) {
                 throw new RuntimeException('Control proof identity changed within verification.');

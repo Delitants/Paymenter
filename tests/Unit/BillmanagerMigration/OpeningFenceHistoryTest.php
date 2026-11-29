@@ -157,6 +157,39 @@ class OpeningFenceHistoryTest extends TestCase
         $this->denied(fn () => OpeningFenceHistoryVerifier::assertPrefix($this->verify($other, $other['records']['capture_history_ref']), $whole));
     }
 
+    public function test_verified_prefix_keeps_exact_original_references_and_rechecks_their_bytes(): void
+    {
+        $fixture = CaptureProofFixture::history();
+        $live = new ControlProofGraph;
+        $history = OpeningFenceHistoryVerifier::verify($fixture['history_ref'], $live, $fixture['trust_path']);
+        $reference = $fixture['records']['capture_history_ref'];
+        $prefix = OpeningFenceHistoryVerifier::readVerifiedPrefix($reference, new ControlProofGraph, $history, $live);
+        self::assertSame($this->verify($fixture, $reference), $prefix);
+
+        $original = $prefix['entries'][0]['signature_ref']['path'];
+        $live->assertUnchanged([$original]);
+        ProofFactory::write($original, '{}');
+        $this->denied(fn () => $live->assertUnchanged([$original]));
+    }
+
+    public function test_verified_prefix_requires_the_original_index_and_falls_back_for_different_references(): void
+    {
+        $fixture = CaptureProofFixture::history();
+        $live = new ControlProofGraph;
+        $history = OpeningFenceHistoryVerifier::verify($fixture['history_ref'], $live, $fixture['trust_path']);
+        $pairs = $fixture['records']['leases'];
+        $copy = $fixture['records']['directory'] . '/different-original.json';
+        ProofFactory::write($copy, file_get_contents($pairs[0]['payload']['path']));
+        $pairs[0]['payload']['path'] = $copy;
+        $other = $this->alternative($fixture, $pairs);
+        self::assertNull(OpeningFenceHistoryVerifier::readVerifiedPrefix($other, new ControlProofGraph, $history, $live));
+        self::assertCount(3, $this->verify($fixture, $other)['entries']);
+
+        $reference = $fixture['records']['capture_history_ref'];
+        ProofFactory::write($reference['path'], '{}');
+        $this->denied(fn () => OpeningFenceHistoryVerifier::readVerifiedPrefix($reference, new ControlProofGraph, $history, $live));
+    }
+
     public function test_all_ancestors_use_current_trust_and_revocation(): void
     {
         foreach (['revoked_keys' => ['fixture'], 'revoked_nonces' => ['fixture-capture-1']] as $field => $value) {

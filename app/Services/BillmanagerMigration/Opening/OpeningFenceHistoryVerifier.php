@@ -112,6 +112,26 @@ final class OpeningFenceHistoryVerifier
         return ['reference' => $historyRef, 'entries' => $entries];
     }
 
+    /** Match an original index to history already checked in the current transaction. */
+    public static function readVerifiedPrefix(array $reference, ControlProofGraph $graph, array $verified, ControlProofGraph $verifiedOriginals): ?array
+    {
+        $file = $graph->read($reference, 'history');
+        $index = self::decodeIndex($file['bytes']);
+        ProofSchema::leaseHistory($index);
+        if (!$graph->permitsOriginalReuse($verifiedOriginals, $reference['path'], $file)
+            || count($index['leases']) > count($verified['entries'])) {
+            return null;
+        }
+        foreach ($index['leases'] as $position => $pair) {
+            $entry = $verified['entries'][$position];
+            if ($pair['payload'] !== $entry['payload_ref'] || $pair['signature'] !== $entry['signature_ref']) {
+                return null;
+            }
+        }
+
+        return ['reference' => $reference, 'entries' => array_slice($verified['entries'], 0, count($index['leases']))];
+    }
+
     private static function decodeIndex(string $bytes): array
     {
         $index = json_decode($bytes);
