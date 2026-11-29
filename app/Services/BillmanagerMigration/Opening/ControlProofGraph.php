@@ -25,6 +25,17 @@ final class ControlProofGraph
 
     private array $limits = [];
 
+    private ?HistoricalProofFiles $historicalFiles = null;
+
+    /** Share original lease reads across branches of one receipt verification. */
+    public function forRecordedReceipts(): self
+    {
+        $graph = clone $this;
+        $graph->historicalFiles = new HistoricalProofFiles;
+
+        return $graph;
+    }
+
     /** @return array{bytes:string,sha256:string,device:int,inode:int} */
     public function read(array $reference, string $kind, array $ancestors = []): array
     {
@@ -61,6 +72,7 @@ final class ControlProofGraph
                 throw new RuntimeException('Control proof identity changed within verification.');
             }
         }
+        $this->historicalFiles?->assertUnchanged();
     }
 
     private function load(string $path, string $kind, array $ancestors): array
@@ -88,7 +100,10 @@ final class ControlProofGraph
         $known = $this->documents[$identity] ?? null;
         // Known originals may be revalidated at a full budget. A new original
         // must fit the remaining allowance before any content is allocated.
-        $file = PrivateProofFile::read($path, 0, $known ? $limit : min($limit, self::TOTAL_BYTES - $this->bytes));
+        $readLimit = $known ? $limit : min($limit, self::TOTAL_BYTES - $this->bytes);
+        $file = $kind === 'control' && $ancestors !== [] && $this->historicalFiles !== null
+            ? $this->historicalFiles->read($path, $readLimit)
+            : PrivateProofFile::read($path, 0, $readLimit);
         $facts = ['sha256' => $file['sha256'], 'device' => $file['device'], 'inode' => $file['inode']];
         if ((isset($this->paths[$path]) && $this->paths[$path] !== $facts) || ($known !== null && $known !== $facts)) {
             throw new RuntimeException('Control proof identity changed within verification.');

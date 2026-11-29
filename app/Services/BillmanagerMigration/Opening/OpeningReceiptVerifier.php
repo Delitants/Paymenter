@@ -81,6 +81,7 @@ final class OpeningReceiptVerifier
         }
         $source = $lineage['source_facts'] ?? ($preparation ?? new OpeningPreparation)->sourceFacts($bundle);
         $historyVerifier = new OpeningFenceHistoryVerifier;
+        $recordedOriginals = $originals?->forRecordedReceipts();
         $accounts = $source['accounts'];
         $attempts = (new OpeningAttemptJournal($batch->grant_sha256))->attempts($bundle);
         $attemptIndex = [];
@@ -138,7 +139,7 @@ final class OpeningReceiptVerifier
             }
             $fence = $lineage === null
                 ? self::historicalFence($bundle, $delta['fence_proof'])
-                : self::historicalFenceV2($delta['fence_proof'], $lineage, clone $originals, $trustPath, $historyVerifier);
+                : self::historicalFenceV2($delta['fence_proof'], $lineage, clone $recordedOriginals, $trustPath, $historyVerifier);
             $row = ['batch_row' => $batchRaw, 'receipt_row' => $raw, 'wallet_row' => $delta['wallet_row'], 'credit_before' => $delta['credit_before'], 'credit_after' => $delta['credit_after'], 'attempts' => $attempts, 'fence' => $fence];
             if ($bundle->usesCaptureLineage()) {
                 $created = \DateTimeImmutable::createFromFormat('!Y-m-d H:i:s', $raw['created_at'], new \DateTimeZone('UTC'));
@@ -150,7 +151,7 @@ final class OpeningReceiptVerifier
             $rows[] = $row;
         }
         if ($lineage !== null) {
-            $originals->assertUnchanged();
+            $recordedOriginals->assertUnchanged();
             if (PrivateProofFile::fingerprint($trustPath, 0)['sha256'] !== $lineage['trust_sha256']) {
                 throw new RuntimeException('Opening trust changed during receipt verification.');
             }

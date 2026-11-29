@@ -92,6 +92,37 @@ class ControlProofGraphTest extends TestCase
         $this->denied(fn () => (new ControlProofGraph)->read($p, 'unknown'));
     }
 
+    public function test_recorded_branches_check_original_bytes_again_before_accepting(): void
+    {
+        $originals = (new ControlProofGraph)->forRecordedReceipts();
+        $leaf = $this->file('signed-original', 64);
+        $firstIndex = $this->file('first-index', 1);
+        $secondIndex = $this->file('second-index', 1);
+        $first = (clone $originals)->read($leaf, 'control', [$firstIndex['path']]);
+        $second = (clone $originals)->read($leaf, 'control', [$secondIndex['path']]);
+
+        self::assertSame($first, $second);
+        $originals->assertUnchanged();
+        ProofFactory::write($leaf['path'], str_repeat('b', 64));
+        $this->denied(fn () => $originals->assertUnchanged());
+    }
+
+    public function test_recorded_originals_still_count_against_each_branch_budget(): void
+    {
+        $originals = (new ControlProofGraph)->forRecordedReceipts();
+        $leaf = $this->file('shared-leaf', 1);
+        $first = clone $originals;
+        $first->read($leaf, 'control', [$this->dir . '/first-root']);
+        $full = clone $originals;
+        for ($index = 0; $index < 8; $index++) {
+            $full->read($this->file('full-branch-' . $index, 4194304), 'history');
+        }
+
+        $this->denied(fn () => $full->read($leaf, 'control', [$this->dir . '/full-root']));
+        self::assertSame(['bytes' => 33554432, 'documents' => 8], $full->usage());
+        $originals->assertUnchanged();
+    }
+
     public function test_changed_ordinary_file_or_reference_never_reuses_verified_bytes(): void
     {
         self::assertTrue(class_exists(ControlProofGraph::class));
