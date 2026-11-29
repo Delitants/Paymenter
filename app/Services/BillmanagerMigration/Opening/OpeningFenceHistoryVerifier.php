@@ -13,6 +13,10 @@ final class OpeningFenceHistoryVerifier
 
     private ?string $trustHash = null;
 
+    private ?array $receiptHistory = null;
+
+    private array $receiptPrefixLengths = [];
+
     /** @return array{reference:array{path:string,sha256:string},entries:list<array{payload:array,signature:array,payload_ref:array,signature_ref:array,payload_bytes:string}>} */
     public static function verify(array $historyRef, ControlProofGraph $graph, string $trustPath): array
     {
@@ -115,7 +119,30 @@ final class OpeningFenceHistoryVerifier
     /** Match an original index to history already checked in the current transaction. */
     public static function readVerifiedPrefix(array $reference, ControlProofGraph $graph, array $verified, ControlProofGraph $verifiedOriginals): ?array
     {
+        return self::readPrefix($reference, $graph, $verified, $verifiedOriginals);
+    }
+
+    public function readVerifiedReceiptPrefix(array $reference, ControlProofGraph $graph, array $verified, ControlProofGraph $verifiedOriginals): ?array
+    {
+        if ($this->receiptHistory !== $verified) {
+            $this->receiptPrefixLengths = self::compactPrefixLengths($verified['entries']);
+            $this->receiptHistory = $verified;
+        }
+
+        return self::readPrefix($reference, $graph, $verified, $verifiedOriginals, $this->receiptPrefixLengths);
+    }
+
+    private static function readPrefix(array $reference, ControlProofGraph $graph, array $verified,
+        ControlProofGraph $verifiedOriginals, array $compactLengths = []): ?array
+    {
         $file = $graph->read($reference, 'history');
+        $length = $compactLengths[$file['sha256']] ?? null;
+        if ($length !== null) {
+            return $graph->permitsOriginalReuse($verifiedOriginals, $reference['path'], $file)
+                ? ['reference' => $reference, 'entries' => array_slice($verified['entries'], 0, $length)]
+                : null;
+        }
+
         $index = self::decodeIndex($file['bytes']);
         ProofSchema::leaseHistory($index);
         if (!$graph->permitsOriginalReuse($verifiedOriginals, $reference['path'], $file)
@@ -130,6 +157,36 @@ final class OpeningFenceHistoryVerifier
         }
 
         return ['reference' => $reference, 'entries' => array_slice($verified['entries'], 0, count($index['leases']))];
+    }
+
+    private static function compactPrefixLengths(array $entries): array
+    {
+        // Cover the compact producer formats using the exact verified reference order.
+        $formats = [
+            ['{"leases":[', '],"purpose":"account-opening-lease-history","schema_version":1}'],
+            ['{"schema_version":1,"purpose":"account-opening-lease-history","leases":[', ']}'],
+        ];
+        $contexts = [];
+        foreach ($formats as [$header, $suffix]) {
+            $context = hash_init('sha256');
+            hash_update($context, $header);
+            $contexts[] = [$context, $suffix];
+        }
+        $lengths = [];
+        foreach ($entries as $position => $entry) {
+            $pair = ['payload' => $entry['payload_ref'], 'signature' => $entry['signature_ref']];
+            $bytes = ($position === 0 ? '' : ',') . json_encode($pair, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES);
+            foreach ($contexts as [$context, $suffix]) {
+                hash_update($context, $bytes);
+                $closed = hash_copy($context);
+                hash_update($closed, $suffix);
+                $lengths[hash_final(hash_copy($closed))] = $position + 1;
+                hash_update($closed, "\n");
+                $lengths[hash_final($closed)] = $position + 1;
+            }
+        }
+
+        return $lengths;
     }
 
     private static function decodeIndex(string $bytes): array

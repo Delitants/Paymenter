@@ -165,6 +165,14 @@ class OpeningFenceHistoryTest extends TestCase
         $reference = $fixture['records']['capture_history_ref'];
         $prefix = OpeningFenceHistoryVerifier::readVerifiedPrefix($reference, new ControlProofGraph, $history, $live);
         self::assertSame($this->verify($fixture, $reference), $prefix);
+        $reader = new OpeningFenceHistoryVerifier;
+        self::assertSame($prefix, $reader->readVerifiedReceiptPrefix($reference, new ControlProofGraph, $history, $live));
+
+        $index = json_decode(file_get_contents($reference['path']), true, flags: JSON_THROW_ON_ERROR);
+        $alternate = $fixture['records']['directory'] . '/indented-prefix.json';
+        ProofFactory::write($alternate, json_encode($index, JSON_THROW_ON_ERROR | JSON_PRETTY_PRINT));
+        $indented = ['path' => $alternate, 'sha256' => hash_file('sha256', $alternate)];
+        self::assertSame($this->verify($fixture, $indented), $reader->readVerifiedReceiptPrefix($indented, new ControlProofGraph, $history, $live));
 
         $original = $prefix['entries'][0]['signature_ref']['path'];
         $live->assertUnchanged([$original]);
@@ -183,7 +191,14 @@ class OpeningFenceHistoryTest extends TestCase
         $pairs[0]['payload']['path'] = $copy;
         $other = $this->alternative($fixture, $pairs);
         self::assertNull(OpeningFenceHistoryVerifier::readVerifiedPrefix($other, new ControlProofGraph, $history, $live));
+        $reader = new OpeningFenceHistoryVerifier;
+        self::assertNull($reader->readVerifiedReceiptPrefix($other, new ControlProofGraph, $history, $live));
         self::assertCount(3, $this->verify($fixture, $other)['entries']);
+
+        $reordered = $fixture['records']['leases'];
+        $reordered[0]['payload'] = array_reverse($reordered[0]['payload'], true);
+        $differentOrder = $this->alternative($fixture, $reordered);
+        self::assertNull($reader->readVerifiedReceiptPrefix($differentOrder, new ControlProofGraph, $history, $live));
 
         $reference = $fixture['records']['capture_history_ref'];
         ProofFactory::write($reference['path'], '{}');

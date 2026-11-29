@@ -236,7 +236,7 @@ final class OpeningReceiptVerifier
         }
         $history = null;
         if ($capture !== null) {
-            $history = OpeningFenceHistoryVerifier::readVerifiedPrefix($proof['history'], $graph,
+            $history = $verifier->readVerifiedReceiptPrefix($proof['history'], $graph,
                 $capture['live_history'], $capture['live_originals']);
             if ($history !== null) {
                 if (PrivateProofFile::fingerprint($trustPath, 0)['sha256'] !== $lineage['trust_sha256']) {
