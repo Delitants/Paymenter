@@ -16,6 +16,10 @@ final class BalancePreview
         if ($creditLimitPolicy !== null && $creditLimitPolicy !== 'preserve') {
             throw new RuntimeException('Unsupported credit limit policy');
         }
+        $activityCutoff = $snapshot->activityCutoff();
+        if ($activityCutoff !== null && $activationCutoff !== $activityCutoff) {
+            throw new RuntimeException('Activity balance preview requires the verified account cutoff');
+        }
         $import = DB::table('billmanager_imports')->where([
             'id' => $context->importId, 'source_host' => $snapshot->sourceHost(), 'snapshot_sha256' => $snapshot->checksum(),
         ]);
@@ -30,6 +34,7 @@ final class BalancePreview
         $owners = [];
         $members = [];
         $eligible = [];
+        $disabledOwners = [];
         foreach ($snapshot->rows('accounts') as $source) {
             $mapping = DB::table('billmanager_mappings')->where([
                 'source_host' => $context->sourceHost, 'source_table' => 'accounts', 'source_id' => (string) $source['id'],
@@ -56,8 +61,11 @@ final class BalancePreview
                     throw new RuntimeException('Balance preview requires held source members');
                 }
                 $expected[(int) $user['id']] = (int) $id;
-                if ($user['last_login'] >= $activationCutoff) {
+                if ($activityCutoff === null && $user['last_login'] >= $activationCutoff) {
                     $eligible[$source['id']] = true;
+                }
+                if ($activityCutoff !== null && $user['enabled'] === 'off' && (int) $account->owner_user_id === (int) $id) {
+                    $disabledOwners[$source['id']] = true;
                 }
             }
             $actual = DB::table('billmanager_members')->where('account_id', $account->id)->pluck('user_id', 'source_user_id')->map(fn ($id) => (int) $id)->all();
@@ -100,7 +108,7 @@ final class BalancePreview
             $exact = BigDecimal::of(FinancialRows::decimal($row['balance']));
             $rounded = $exact->toScale(2, RoundingMode::HALF_UP);
             $creditLimit = FinancialRows::decimal($row['creditlimit']);
-            $isEligible = isset($eligible[$account]);
+            $isEligible = $activityCutoff !== null || isset($eligible[$account]);
             $reasons = [];
             if (!DB::table('currencies')->where('code', $currency)->exists()) {
                 $reasons[] = 'native_currency_unavailable';
@@ -125,6 +133,9 @@ final class BalancePreview
             }
             if (count($members[$account]) > 1) {
                 $reasons[] = 'shared_account';
+            }
+            if (isset($disabledOwners[$account])) {
+                $reasons[] = 'source_owner_disabled';
             }
             $provisional = [];
             foreach ($promisedBySubaccount[(string) $row['id']] ?? [] as $payment) {
@@ -176,6 +187,9 @@ final class BalancePreview
             'source_host' => $snapshot->sourceHost(), 'snapshot_sha256' => $snapshot->checksum(),
             'captured_at_utc' => $snapshot->capturedAt(), 'source_timezone' => $snapshot->sourceTimezone(),
             'activation_cutoff' => $activationCutoff, 'counts' => $counts, 'entries' => $entries];
+        if ($activityCutoff !== null) {
+            $plan['activity_cutoff'] = $activityCutoff;
+        }
         if ($creditLimitPolicy !== null) {
             $plan['credit_limit_policy'] = $creditLimitPolicy;
         }

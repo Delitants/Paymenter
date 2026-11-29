@@ -178,6 +178,11 @@ final class Snapshot
         return $this->data['schema_version'] === 2;
     }
 
+    public function activityCutoff(): ?string
+    {
+        return $this->hasActivityScope() ? $this->data['activity_cutoff'] : null;
+    }
+
     public function rows(string $table): array
     {
         return $this->data['tables'][$table] ?? [];

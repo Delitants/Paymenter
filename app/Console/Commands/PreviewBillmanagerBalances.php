@@ -12,30 +12,33 @@ use RuntimeException;
 
 class PreviewBillmanagerBalances extends Command
 {
-    protected $signature = 'billmanager:balances:preview {snapshot} {--source=} {--login-cutoff=} {--activation-cutoff=} {--credit-limit-policy=} {--report=}';
+    protected $signature = 'billmanager:balances:preview {snapshot} {--source=} {--login-cutoff=} {--activity-cutoff=} {--activation-cutoff=} {--credit-limit-policy=} {--report=}';
 
     protected $description = 'Preview held BILLmanager balances without creating spendable credits';
 
     public function handle(): int
     {
         try {
-            if (!$this->option('source') || !$this->option('login-cutoff')) {
-                throw new RuntimeException('Expected source identity and login cutoff are required');
+            $activityScope = $this->input->hasParameterOption('--activity-cutoff');
+            $loginScope = $this->input->hasParameterOption('--login-cutoff');
+            $scopeCutoff = $this->option($activityScope ? 'activity-cutoff' : 'login-cutoff');
+            if (!$this->option('source') || !$scopeCutoff || $activityScope === $loginScope) {
+                throw new RuntimeException('An expected source identity and exactly one cutoff are required');
             }
             if ($this->option('credit-limit-policy') === null && $this->input->hasParameterOption('--credit-limit-policy')) {
                 throw new RuntimeException('An explicit credit limit policy requires a value');
             }
-            $cutoff = $this->option('activation-cutoff') ?: $this->option('login-cutoff');
-            foreach ([$this->option('login-cutoff'), $cutoff] as $date) {
+            $cutoff = $this->option('activation-cutoff') ?: $scopeCutoff;
+            foreach ([$scopeCutoff, $cutoff] as $date) {
                 $parsed = DateTimeImmutable::createFromFormat('!Y-m-d H:i:s', $date);
                 if (!$parsed || $parsed->format('Y-m-d H:i:s') !== $date) {
                     throw new RuntimeException('Cutoffs must be valid source-local dates in Y-m-d H:i:s format');
                 }
             }
-            if ($cutoff < $this->option('login-cutoff')) {
+            if ($cutoff < $scopeCutoff) {
                 throw new RuntimeException('Activation cutoff cannot expand the snapshot cohort');
             }
-            $snapshot = Snapshot::load($this->argument('snapshot'), $this->option('source'), $this->option('login-cutoff'));
+            $snapshot = Snapshot::load($this->argument('snapshot'), $this->option('source'), $scopeCutoff, $activityScope);
             $plan = DB::transaction(function () use ($snapshot, $cutoff) {
                 $row = DB::table('billmanager_imports')->where(['source_host' => $snapshot->sourceHost(), 'snapshot_sha256' => $snapshot->checksum()])->sole();
 

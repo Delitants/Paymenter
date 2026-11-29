@@ -32,7 +32,7 @@ class BalancePreviewTest extends TestCase
         parent::tearDown();
     }
 
-    private function fixture(array $overrides = []): array
+    private function fixture(array $overrides = [], ?string $activityCutoff = null): array
     {
         $tables = array_replace([
             'accounts' => [['id' => '10']],
@@ -44,11 +44,13 @@ class BalancePreviewTest extends TestCase
         ], $overrides);
         $path = tempnam(sys_get_temp_dir(), 'balance-snapshot-');
         $this->files = array_merge($this->files, [$path, $path . '.sha256', $path . '.report']);
-        file_put_contents($path, json_encode(['schema_version' => 1, 'source_host' => '192.0.2.10',
-            'login_cutoff' => '2024-01-01 00:00:00', 'captured_at_utc' => '2026-01-01T00:00:00Z',
-            'source_timezone' => 'UTC', 'tables' => $tables]));
+        $scope = $activityCutoff === null
+            ? ['schema_version' => 1, 'login_cutoff' => '2024-01-01 00:00:00']
+            : ['schema_version' => 2, 'activity_cutoff' => $activityCutoff, 'consistent_snapshot' => true];
+        file_put_contents($path, json_encode($scope + ['source_host' => '192.0.2.10',
+            'captured_at_utc' => '2026-01-01T00:00:00Z', 'source_timezone' => 'UTC', 'tables' => $tables], JSON_THROW_ON_ERROR));
         file_put_contents($path . '.sha256', hash_file('sha256', $path));
-        $snapshot = Snapshot::load($path, '192.0.2.10', '2024-01-01 00:00:00');
+        $snapshot = Snapshot::load($path, '192.0.2.10', $activityCutoff ?? '2024-01-01 00:00:00', $activityCutoff !== null);
         $id = DB::table('billmanager_imports')->insertGetId(['source_host' => '192.0.2.10', 'snapshot_sha256' => $snapshot->checksum(), 'status' => 'prepared_partial']);
         $context = new ImportContext($id, '192.0.2.10');
         (new CustomerImporter)->import($snapshot, $context);
@@ -189,6 +191,47 @@ class BalancePreviewTest extends TestCase
     public function test_native_balance_preview_is_registered(): void
     {
         $this->assertArrayHasKey('billmanager:balances:preview', Artisan::all());
+    }
+
+    public function test_activity_balance_preview_includes_current_service_without_a_recent_login(): void
+    {
+        $cutoff = '2022-01-01 00:00:00';
+        [$path] = $this->fixture([
+            'accounts' => [['id' => '10', 'registration_date' => '2020-01-01']],
+            'users' => [['id' => '11', 'account' => '10', 'enabled' => 'on', 'level' => '16', 'email' => 'balance@example.test']],
+            'items' => [['id' => '21', 'account' => '10', 'status' => '2']],
+        ], $cutoff);
+        $options = ['snapshot' => $path, '--source' => '192.0.2.10', '--activity-cutoff' => $cutoff, '--report' => $path . '.report'];
+
+        $this->artisan('billmanager:balances:preview', $options + ['--login-cutoff' => $cutoff])->assertFailed();
+        $this->artisan('billmanager:balances:preview', $options + ['--activation-cutoff' => '2023-01-01 00:00:00'])->assertFailed();
+        $this->assertFileDoesNotExist($path . '.report');
+        $this->artisan('billmanager:balances:preview', $options + ['--credit-limit-policy' => 'preserve'])->assertSuccessful();
+
+        $plan = json_decode(file_get_contents($path . '.report'), true, flags: JSON_THROW_ON_ERROR);
+        $this->assertSame($cutoff, $plan['activity_cutoff']);
+        $this->assertSame(1, $plan['counts']['eligible']);
+        $this->assertSame('12.35', $plan['entries'][0]['proposed_credit']);
+        $this->assertFalse($plan['application_authorized']);
+        $this->assertSame(0, Credit::count());
+        $this->assertSame(1, DB::table('billmanager_holds')->whereNull('released_at')->count());
+    }
+
+    public function test_activity_preview_requires_review_for_a_disabled_source_owner(): void
+    {
+        $cutoff = '2022-01-01 00:00:00';
+        [$path, $context] = $this->fixture([
+            'users' => [['id' => '11', 'account' => '10', 'enabled' => 'off', 'level' => '16', 'email' => 'balance@example.test']],
+            'payments' => [['id' => '41', 'subaccount' => '31', 'status' => '3', 'createdate' => '2025-01-01', 'subaccountamount' => '5.0000', 'usedamount' => '1.0000']],
+        ], $cutoff);
+        $snapshot = Snapshot::load($path, '192.0.2.10', $cutoff, activityScope: true);
+        $plan = (new BalancePreview)->prepare($snapshot, $context, $cutoff, 'preserve');
+
+        $this->assertSame(1, $plan['counts']['eligible']);
+        $this->assertSame(1, $plan['counts']['review_required']);
+        $this->assertSame(['provisional_funds', 'source_owner_disabled'], $plan['entries'][0]['review_reasons']);
+        $this->assertFalse($plan['application_authorized']);
+        $this->assertSame(0, Credit::count());
     }
 
     public function test_preserved_credit_limit_option_is_registered(): void
