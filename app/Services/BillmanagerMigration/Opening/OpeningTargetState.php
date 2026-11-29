@@ -107,7 +107,9 @@ final class OpeningTargetState
 
     private static function sortRows(array &$rows): void
     {
-        usort($rows, fn ($a, $b) => strcmp(CanonicalPolicy::bytes($a), CanonicalPolicy::bytes($b)));
+        $keys = array_map(CanonicalPolicy::bytes(...), $rows);
+        asort($keys, SORT_STRING);
+        $rows = array_map(fn ($key) => $rows[$key], array_keys($keys));
     }
 
     public function assertInitial(array $baseline, array $batchAttempts): void

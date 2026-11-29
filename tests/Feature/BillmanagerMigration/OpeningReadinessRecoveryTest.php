@@ -139,7 +139,19 @@ class OpeningReadinessRecoveryTest extends TestCase
         $p = $this->fixture();
         $holds = DB::table('billmanager_holds')->orderBy('id')->get()->all();
         self::assertSame('sealed', (new OpeningBatchOperator)->apply($p['bundle'], $p['approval_path'], $p['signature_path'])['status']);
-        $rows = OpeningReceiptVerifier::committedRows($p['bundle'], AccountOpeningBatch::sole());
+        DB::enableQueryLog();
+        try {
+            $rows = OpeningReceiptVerifier::committedRows($p['bundle'], AccountOpeningBatch::sole());
+            $individualReads = array_filter(DB::getQueryLog(), static function (array $query): bool {
+                $sql = str_replace(['`', '"'], '', $query['query']);
+
+                return str_starts_with($sql, 'select * from account_opening_receipts where id = ?');
+            });
+        } finally {
+            DB::disableQueryLog();
+            DB::flushQueryLog();
+        }
+        self::assertCount(0, $individualReads, 'Receipt readback fetched individual receipt rows.');
         self::assertCount(3, $rows);
         foreach (array_slice($rows, 1) as $row) {
             $raw = $row['receipt_row'];

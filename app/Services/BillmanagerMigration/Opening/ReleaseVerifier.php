@@ -9,6 +9,8 @@ use RuntimeException;
 
 final class ReleaseVerifier
 {
+    private const DIGEST_READ_LIMIT = 1048576;
+
     private static ?string $parsedHash = null;
 
     private static ?array $parsedManifest = null;
@@ -70,6 +72,7 @@ final class ReleaseVerifier
             }
         }
         $actual = [];
+        $useOpenSsl = function_exists('openssl_digest');
         foreach (new RecursiveIteratorIterator(new RecursiveDirectoryIterator($root, \FilesystemIterator::SKIP_DOTS)) as $file) {
             $path = substr($file->getPathname(), strlen($root) + 1);
             if ($file->isLink()) {
@@ -85,7 +88,7 @@ final class ReleaseVerifier
                 }
             }
             if (!$generated) {
-                $actual[$path] = hash_file('sha256', $file->getPathname());
+                $actual[$path] = self::digestFile($file->getPathname(), $useOpenSsl);
             }
         }
         ksort($actual);
@@ -94,6 +97,25 @@ final class ReleaseVerifier
         if ($actual !== $expected) {
             throw new RuntimeException('Installed release bytes or population changed.');
         }
+    }
+
+    private static function digestFile(string $path, bool $useOpenSsl): string
+    {
+        if ($useOpenSsl) {
+            $bytes = file_get_contents($path, false, null, 0, self::DIGEST_READ_LIMIT + 1);
+            if ($bytes !== false && strlen($bytes) <= self::DIGEST_READ_LIMIT) {
+                $digest = openssl_digest($bytes, 'sha256');
+                if ($digest !== false) {
+                    return $digest;
+                }
+            }
+        }
+        $digest = hash_file('sha256', $path);
+        if ($digest === false) {
+            throw new RuntimeException('An installed release file could not be hashed.');
+        }
+
+        return $digest;
     }
 
     public static function configurationHash(bool $currentRead = false): string

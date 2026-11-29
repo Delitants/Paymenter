@@ -8,11 +8,14 @@ use App\Models\AccountWallet;
 use App\Services\Accounts\AccountAmount;
 use App\Services\Accounts\AccountWriteContext;
 use App\Services\Accounts\OpeningEvidence;
+use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Support\Facades\DB;
 use RuntimeException;
 
 final class OpeningReceiptVerifier
 {
+    private const READ_BATCH_SIZE = 128;
+
     public static function evidence(OpeningBundle $bundle, AccountOpeningBatch $batch, array $account): OpeningEvidence
     {
         return self::fromSourceFacts($batch, $account, $bundle->snapshot()->checksum(), $bundle->data()['policy_sha256']);
@@ -96,8 +99,7 @@ final class OpeningReceiptVerifier
         $rows = [['batch_row' => $batchRaw, 'receipt_row' => null, 'wallet_row' => null, 'credit_before' => null, 'credit_after' => null, 'attempts' => $attempts, 'batch_attempts' => (new OpeningAttemptJournal($batch->grant_sha256))->batchAttempts($bundle)]];
         $usedAttempts = [];
         $verifiedPrefixLength = 0;
-        foreach ($receipts as $receipt) {
-            $raw = (array) DB::table('account_opening_receipts')->where('id', $receipt->id)->sole();
+        foreach (self::readReceiptRows($receipts) as [$receipt, $raw, $wallet, $rawWallet, $cash, $postingIssue]) {
             if ($raw !== $receipt->getRawOriginal() || OpeningBatchStore::receiptHash($raw) !== $receipt->receipt_sha256) {
                 throw new RuntimeException('Durable opening receipt bytes changed.');
             }
@@ -109,15 +111,13 @@ final class OpeningReceiptVerifier
             }
             $evidence = self::fromSourceFacts($batch, $matches[0], $source['snapshot_sha256'], $source['policy_sha256']);
             $expected = AccountWriteContext::openingAttributesFrom($evidence);
-            $wallet = AccountWallet::findOrFail($receipt->wallet_id);
-            $cash = DB::table('credits')->where('user_id', $evidence->ownerId)->where('currency_code', $evidence->currency)->get();
             $balance = AccountAmount::parse($expected['balance']);
             $expectedCash = $balance->compare(AccountAmount::parse('0')) > 0 ? $balance->floorCents() : '0.00';
-            if ($receipt->owner_id !== $evidence->ownerId || $receipt->opening_identity !== $expected['opening_identity'] || $wallet->only(array_keys($expected)) !== $expected ||
+            if ($wallet === null || $receipt->owner_id !== $evidence->ownerId || $receipt->opening_identity !== $expected['opening_identity'] || $wallet->only(array_keys($expected)) !== $expected ||
                 $receipt->evidence_sha256 !== hash('sha256', CanonicalPolicy::bytes(get_object_vars($evidence))) ||
-                $delta['wallet_row'] !== (array) DB::table('account_wallets')->where('id', $wallet->id)->sole() || $cash->count() !== 1 || $delta['credit_after'] !== (array) $cash->first() ||
-                $delta['credit_after']['amount'] !== $expectedCash || $wallet->movements()->exists() || $wallet->allocations()->exists() || $wallet->reservations()->exists() ||
-                DB::table('account_posting_issues')->where('wallet_id', $wallet->id)->exists()) {
+                $delta['wallet_row'] !== $rawWallet || $cash?->count() !== 1 || $delta['credit_after'] !== (array) $cash->first() ||
+                $delta['credit_after']['amount'] !== $expectedCash || $wallet->movements_exists || $wallet->allocations_exists || $wallet->reservations_exists ||
+                $postingIssue) {
                 throw new RuntimeException('Opening wallet or cash projection facts changed.');
             }
             if ($delta['credit_before'] !== null) {
@@ -168,6 +168,29 @@ final class OpeningReceiptVerifier
         }
 
         return $rows;
+    }
+
+    /** Read each batch again as raw rows and hydrate the wallet relations separately. */
+    private static function readReceiptRows(Collection $receipts): iterable
+    {
+        foreach ($receipts->chunk(self::READ_BATCH_SIZE) as $group) {
+            $walletIds = $group->pluck('wallet_id')->all();
+            $rawReceipts = DB::table('account_opening_receipts')->whereIn('id', $group->modelKeys())->get()->keyBy('id');
+            $wallets = AccountWallet::whereKey($walletIds)->withExists(['movements', 'allocations', 'reservations'])->get()->keyBy('id');
+            $rawWallets = DB::table('account_wallets')->whereIn('id', $walletIds)->get()->keyBy('id');
+            $postingIssues = DB::table('account_posting_issues')->whereIn('wallet_id', $walletIds)->distinct()->pluck('wallet_id')->flip();
+            $credits = [];
+            foreach ($group->groupBy('currency') as $currency => $owners) {
+                $credits[$currency] = DB::table('credits')->where('currency_code', $currency)
+                    ->whereIn('user_id', $owners->pluck('owner_id')->all())->get()->groupBy('user_id');
+            }
+
+            foreach ($group as $receipt) {
+                yield [$receipt, (array) $rawReceipts->get($receipt->id), $wallets->get($receipt->wallet_id),
+                    (array) $rawWallets->get($receipt->wallet_id), $credits[$receipt->currency]->get($receipt->owner_id),
+                    $postingIssues->has($receipt->wallet_id)];
+            }
+        }
     }
 
     private static function historicalFence(OpeningBundle $bundle, array $proof): array

@@ -138,6 +138,8 @@ class OpeningProofTest extends TestCase
             }
             ProofFactory::write($p['dir'] . '/' . $name, 'fixture-bytes');
         }
+        $largePrefix = str_repeat('a', 1048576);
+        ProofFactory::write($p['dir'] . '/composer.lock', $largePrefix . 'b');
         $files = [];
         foreach (new \RecursiveIteratorIterator(new \RecursiveDirectoryIterator($p['dir'], \FilesystemIterator::SKIP_DOTS)) as $file) {
             $files[substr($file->getPathname(), strlen($p['dir']) + 1)] = hash_file('sha256', $file->getPathname());
@@ -146,6 +148,9 @@ class OpeningProofTest extends TestCase
             'generated_paths' => ['storage/logs', 'storage/framework/cache/data', 'storage/framework/sessions']];
         ReleaseVerifier::assertManifest($p['dir'], $manifest);
         self::assertTrue(is_file($p['dir'] . '/artisan'));
+        ProofFactory::write($p['dir'] . '/composer.lock', $largePrefix . 'c');
+        $this->denied(fn () => ReleaseVerifier::assertManifest($p['dir'], $manifest));
+        ProofFactory::write($p['dir'] . '/composer.lock', $largePrefix . 'b');
         ProofFactory::write($p['dir'] . '/vendor/autoload.php', 'changed dependency');
         $this->denied(fn () => ReleaseVerifier::assertManifest($p['dir'], $manifest));
         ProofFactory::write($p['dir'] . '/vendor/autoload.php', 'fixture-bytes');
