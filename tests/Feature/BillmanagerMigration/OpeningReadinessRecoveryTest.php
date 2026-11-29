@@ -95,11 +95,7 @@ class OpeningReadinessRecoveryTest extends TestCase
     private function stopCustody(array $p): void
     {
         self::assertTrue(posix_kill($p['custodian_pid'], SIGSTOP));
-        $deadline = microtime(true) + 5;
-        while (preg_match('/^State:\s+[Tt]\b/m', file_get_contents('/proc/' . $p['custodian_pid'] . '/status')) !== 1 && microtime(true) < $deadline) {
-            usleep(10000);
-        }
-        self::assertMatchesRegularExpression('/^State:\s+[Tt]\b/m', file_get_contents('/proc/' . $p['custodian_pid'] . '/status'));
+        self::assertTrue(ProofFactory::waitForStoppedChild($p['custodian_pid'], microtime(true) + 5));
     }
 
     private function current(array $p): array

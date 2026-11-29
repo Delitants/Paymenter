@@ -135,11 +135,7 @@ class OpeningBatchRaceTest extends TestCase
         // leaving its source fence in place until the console child exits.
         foreach (ProofFactory::$children as $pid) {
             self::assertTrue(posix_kill($pid, SIGSTOP));
-            $deadline = microtime(true) + 5;
-            while (preg_match('/^State:\s+[Tt]\b/m', (string) file_get_contents('/proc/' . $pid . '/status')) !== 1 && microtime(true) < $deadline) {
-                usleep(10000);
-            }
-            self::assertMatchesRegularExpression('/^State:\s+[Tt]\b/m', file_get_contents('/proc/' . $pid . '/status'));
+            self::assertTrue(ProofFactory::waitForStoppedChild($pid, microtime(true) + 5));
         }
         $reference = json_decode(file_get_contents($p['dir'] . '/current-lease.json'), true, flags: JSON_THROW_ON_ERROR);
         $lease = json_decode(file_get_contents($reference['payload']['path']), true, flags: JSON_THROW_ON_ERROR);
@@ -261,11 +257,7 @@ class OpeningBatchRaceTest extends TestCase
     {
         foreach (ProofFactory::$children as $pid) {
             self::assertTrue(posix_kill($pid, SIGSTOP));
-            $deadline = microtime(true) + 5;
-            while (preg_match('/^State:\s+[Tt]\b/m', (string) file_get_contents('/proc/' . $pid . '/status')) !== 1 && microtime(true) < $deadline) {
-                usleep(10000);
-            }
-            self::assertMatchesRegularExpression('/^State:\s+[Tt]\b/m', file_get_contents('/proc/' . $pid . '/status'));
+            self::assertTrue(ProofFactory::waitForStoppedChild($pid, microtime(true) + 5));
         }
         $reference = json_decode(file_get_contents($p['dir'] . '/current-lease.json'), true, flags: JSON_THROW_ON_ERROR);
         $lease = json_decode(file_get_contents($reference['payload']['path']), true, flags: JSON_THROW_ON_ERROR);

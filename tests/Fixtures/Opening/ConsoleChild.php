@@ -67,14 +67,8 @@ final class ConsoleChild
                     throw new RuntimeException('Synthetic process barrier identity changed.');
                 }
                 if ($row['phase'] !== 'committed') {
-                    // proc_get_status consumes waitpid's one-time stop event;
-                    // pid() above may have consumed it already. Linux state is
-                    // the continuing observation of this exact child instead.
-                    $isStopped = fn () => preg_match('/^State:\s+[Tt]\b/m', (string) @file_get_contents('/proc/' . $row['pid'] . '/status')) === 1;
-                    while (!$isStopped() && microtime(true) < $deadline) {
-                        usleep(10000);
-                    }
-                    if (!$isStopped()) {
+                    // proc_get_status may already have consumed the stop event.
+                    if (!ProofFactory::waitForStoppedChild($row['pid'], $deadline)) {
                         throw new RuntimeException('Projection barrier did not stop its actual child.');
                     }
                 }

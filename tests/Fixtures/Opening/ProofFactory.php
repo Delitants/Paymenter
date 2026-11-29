@@ -37,6 +37,27 @@ final class ProofFactory
         chmod($path, 0600);
     }
 
+    public static function waitForStoppedChild(int $pid, float $deadline): bool
+    {
+        // A private PID namespace can still have the host's /proc mount.
+        // Resolve only this process's own children through their namespace PIDs.
+        $parent = readlink('/proc/self');
+        do {
+            $children = preg_split('/\s+/', trim((string) @file_get_contents('/proc/thread-self/children')), -1, PREG_SPLIT_NO_EMPTY);
+            foreach ($children as $visiblePid) {
+                $status = (string) @file_get_contents('/proc/' . $visiblePid . '/status');
+                if (preg_match('/^PPid:\h+(\d+)\h*$/m', $status, $owner) && $owner[1] === $parent &&
+                    preg_match('/^NSpid:\h+(?:\d+\h+)*(\d+)\h*$/m', $status, $namespace) && (int) $namespace[1] === $pid &&
+                    preg_match('/^State:\h+[Tt]\b/m', $status)) {
+                    return true;
+                }
+            }
+            usleep(10000);
+        } while (microtime(true) < $deadline);
+
+        return false;
+    }
+
     public static function cleanup(): void
     {
         foreach (self::$children as $pid) {
