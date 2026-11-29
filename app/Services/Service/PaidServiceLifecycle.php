@@ -16,7 +16,7 @@ final class PaidServiceLifecycle
 {
     public const QUOTE = 'native_paid_service_quote';
 
-    private const KIND = 'paid-service';
+    public const KIND = 'paid-service';
 
     public static function quoteFor(Service $service): ?string
     {
@@ -58,17 +58,22 @@ final class PaidServiceLifecycle
         });
     }
 
-    /** Registrar reconciliation calls this in the same transaction as its confirmed native expiry. */
-    public static function complete(Service $service, InvoiceItem $item): void
+    /** Complete the paid claim in the same transaction as an operator or provider confirms fulfillment. */
+    public static function complete(Service $service, InvoiceItem $item, ?int $operationId = null): bool
     {
-        DB::transaction(function () use ($service, $item) {
+        return DB::transaction(function () use ($service, $item, $operationId) {
             [$service, $item, $context] = self::current($service, $item);
             $operation = self::operation($item);
-            if (!$operation) {
+            if (!$operation || ($operationId !== null && $operation->id !== $operationId)) {
                 throw new RuntimeException('Native paid service claim is missing');
             }
             self::validate($operation, $service, $item, $context);
+            if ($operation->status === 'complete') {
+                return false;
+            }
             $operation->update(['status' => 'complete']);
+
+            return true;
         });
     }
 

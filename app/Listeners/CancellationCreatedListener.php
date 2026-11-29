@@ -5,6 +5,7 @@ namespace App\Listeners;
 use App\Events\ServiceCancellation\Created;
 use App\Jobs\Server\TerminateJob;
 use App\Models\Service;
+use App\Services\Service\ManualServiceWork;
 use Illuminate\Contracts\Queue\ShouldQueue;
 
 class CancellationCreatedListener implements ShouldQueue
@@ -15,6 +16,12 @@ class CancellationCreatedListener implements ShouldQueue
     public function handle(Created $event): void
     {
         if ($event->cancellation->type == 'immediate') {
+            if (ManualServiceWork::applies($event->cancellation->service)
+                && in_array($event->cancellation->service->status, [Service::STATUS_ACTIVE, Service::STATUS_SUSPENDED], true)) {
+                ManualServiceWork::requestCancellation($event->cancellation->service);
+
+                return;
+            }
             if (in_array($event->cancellation->service->status, [Service::STATUS_ACTIVE, Service::STATUS_SUSPENDED])) {
                 TerminateJob::dispatch($event->cancellation->service);
             }

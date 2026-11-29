@@ -13,8 +13,11 @@ use App\Admin\Resources\ServiceResource\RelationManagers\ConfigOptionsRelationMa
 use App\Admin\Resources\ServiceResource\RelationManagers\InvoicesRelationManager;
 use App\Helpers\ExtensionHelper;
 use App\Models\Currency;
+use App\Models\ExtensionOperation;
 use App\Models\Product;
 use App\Models\Service;
+use App\Services\Service\ManualServiceWork;
+use App\Services\Service\PaidServiceLifecycle;
 use Filament\Actions\Action;
 use Filament\Actions\BulkActionGroup;
 use Filament\Actions\DeleteBulkAction;
@@ -219,6 +222,11 @@ class ServiceResource extends Resource
                     ->sortable(),
             ])
             ->filters([
+                Filter::make('manual_work')->label('Pending manual work')
+                    ->query(fn (Builder $query): Builder => $query
+                        ->whereHas('product.server', fn (Builder $server) => $server->where('extension', 'Manual')->where('enabled', true))
+                        ->whereIn('services.id', ExtensionOperation::where('status', 'pending')
+                            ->whereIn('kind', [PaidServiceLifecycle::KIND, ManualServiceWork::SCHEDULED])->select('service_id'))),
                 SelectFilter::make('status')
                     ->label('Status')
                     ->options([

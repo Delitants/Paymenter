@@ -7,6 +7,7 @@ use App\Admin\Resources\ServiceResource;
 use App\Helpers\ExtensionHelper;
 use App\Helpers\NotificationHelper;
 use App\Models\Service;
+use App\Services\Service\ManualServiceWork;
 use Exception;
 use Filament\Actions\Action;
 use Filament\Actions\DeleteAction;
@@ -30,6 +31,24 @@ class EditService extends EditRecord
     protected function getHeaderActions(): array
     {
         return [
+            Action::make('completeManualWork')
+                ->label('Complete manual task')
+                ->visible(fn (Service $record): bool => ManualServiceWork::options($record) !== [])
+                ->schema([
+                    Select::make('task_id')->label('Task')->required()
+                        ->options(fn (Service $record): array => ManualServiceWork::options($record)),
+                ])
+                ->modalDescription('Confirm after you have performed the selected work.')
+                ->action(function (array $data, Service $record, Action $action): void {
+                    try {
+                        ManualServiceWork::complete($record, (int) $data['task_id']);
+                    } catch (\RuntimeException $error) {
+                        Notification::make()->title($error->getMessage())->danger()->send();
+                        $action->halt();
+                    }
+                    $this->refreshFormData(['status', 'expires_at']);
+                    Notification::make()->title('Manual task completed')->success()->send();
+                }),
             Action::make('credentials')
                 ->label('View credentials')
                 ->icon('ri-key-line')

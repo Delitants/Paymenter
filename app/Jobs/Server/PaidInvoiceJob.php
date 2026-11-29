@@ -49,8 +49,10 @@ class PaidInvoiceJob implements ShouldQueue
         }
         if (PaidServiceLifecycle::claim($service, $item)) {
             ExtensionHelper::validateRenewalInvoice($invoice);
-            ExtensionHelper::call($server, 'handlePaidInvoice', [$service, $item]);
-            PaidServiceLifecycle::complete($service, $item);
+            // False leaves the paid claim open for an operator to finish.
+            if (ExtensionHelper::call($server, 'handlePaidInvoice', [$service, $item]) !== false) {
+                PaidServiceLifecycle::complete($service, $item);
+            }
         }
     }
 }

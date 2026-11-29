@@ -23,6 +23,7 @@ use App\Services\Billing\InvoicePricing;
 use App\Services\BillmanagerMigration\MigrationHold;
 use App\Services\Gateways\InvoicePaymentDependencies;
 use App\Services\Gateways\PaymentWriteGuard;
+use App\Services\Service\ManualServiceWork;
 use App\Services\Service\PaidServiceLifecycle;
 use App\Services\Service\RenewServiceService;
 use Brick\Math\BigDecimal;
@@ -106,6 +107,11 @@ class CronJob extends Command
 
                         // If service price is 0, immediately activate next period
                         if ($service->price <= 0) {
+                            if (ManualServiceWork::applies($service)) {
+                                $number += (int) ManualServiceWork::request($service, 'renew');
+
+                                return;
+                            }
                             (new RenewServiceService)->handle($service);
                             $number++;
 
@@ -221,6 +227,11 @@ class CronJob extends Command
                         $service->status !== Service::STATUS_ACTIVE || $service->expires_at >= now()->subDays((int) config('settings.cronjob_order_suspend', 2))) {
                         return;
                     }
+                    if (ManualServiceWork::applies($service)) {
+                        $number += (int) ManualServiceWork::request($service, 'suspend');
+
+                        return;
+                    }
                     $ispmanager = $service->product->server?->extension === 'ISPmanager';
                     if (!$ispmanager) {
                         SuspendJob::dispatch($service);
@@ -251,6 +262,11 @@ class CronJob extends Command
                     $service = Service::whereKey($service->id)->lockForUpdate()->firstOrFail();
                     if (MigrationHold::isHeld($service) || PaidServiceLifecycle::pending($service) ||
                         $service->status !== Service::STATUS_SUSPENDED || $service->expires_at >= now()->subDays((int) config('settings.cronjob_order_terminate', 14))) {
+                        return;
+                    }
+                    if (ManualServiceWork::applies($service)) {
+                        $number += (int) ManualServiceWork::request($service, 'terminate');
+
                         return;
                     }
                     // Existing ISPmanager accounts are retained for operator-managed decommissioning.
