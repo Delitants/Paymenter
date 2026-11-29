@@ -23,23 +23,32 @@ final class OpeningBundle
         $file = PrivateProofFile::read($bundlePath, 0);
         $data = StrictProofJson::decode($file['bytes']);
         $full = ($data['purpose'] ?? '') === 'billmanager-inactive-opening-bundle';
-        $v2 = $full && ($data['schema_version'] ?? null) === 2;
         if (!$full && ($data['purpose'] ?? '') !== 'billmanager-inactive-opening-input') {
             throw new RuntimeException('Unknown opening input purpose.');
         }
-        ProofSchema::keys($data, ['schema_version', 'purpose', 'source_identity', 'login_cutoff', 'activation_cutoff', 'source_timezone', 'import_id', 'scope', 'references',
-            ...($full ? ['target_identity', 'baseline_sql_sha256', 'release_sha256', 'freeze_id', 'freeze_receipt_sha256', 'policy_sha256', 'scope_fingerprint'] : []), ...($v2 ? self::LINEAGE_FIELDS : [])]);
-        if ((!$v2 && $data['schema_version'] !== 1) || !is_string($data['source_identity']) || $data['source_identity'] === '' || strlen($data['source_identity']) > 45 ||
+        $version = $data['schema_version'] ?? null;
+        if (!in_array($version, $full ? [1, 2, 3] : [1, 2], true)) {
+            throw new RuntimeException('Unsupported opening input or bundle version.');
+        }
+        $activity = $version === ($full ? 3 : 2);
+        $cutoffField = $activity ? 'activity_cutoff' : 'login_cutoff';
+        $lineage = $full && $version >= 2;
+        ProofSchema::keys($data, ['schema_version', 'purpose', 'source_identity', $cutoffField, 'activation_cutoff', 'source_timezone', 'import_id', 'scope', 'references',
+            ...($full ? ['target_identity', 'baseline_sql_sha256', 'release_sha256', 'freeze_id', 'freeze_receipt_sha256', 'policy_sha256', 'scope_fingerprint'] : []), ...($lineage ? self::LINEAGE_FIELDS : [])]);
+        if (!is_string($data['source_identity']) || $data['source_identity'] === '' || strlen($data['source_identity']) > 45 ||
             !is_int($data['import_id']) || $data['import_id'] < 1 || !is_array($data['scope']) || !array_is_list($data['scope']) || !is_array($data['references'])) {
             throw new RuntimeException('Invalid opening input identity.');
         }
-        foreach (['login_cutoff', 'activation_cutoff'] as $key) {
+        foreach ([$cutoffField, 'activation_cutoff'] as $key) {
             $date = is_string($data[$key]) ? \DateTimeImmutable::createFromFormat('!Y-m-d H:i:s', $data[$key]) : false;
             if (!$date || $date->format('Y-m-d H:i:s') !== $data[$key]) {
                 throw new RuntimeException('Invalid source-local opening cutoff.');
             }
         }
-        if ($data['activation_cutoff'] < $data['login_cutoff']) {
+        if ($activity && $data['activation_cutoff'] !== $data[$cutoffField]) {
+            throw new RuntimeException('Activation must use the approved activity cutoff.');
+        }
+        if ($data['activation_cutoff'] < $data[$cutoffField]) {
             throw new RuntimeException('Activation cannot expand archive retention.');
         }
         $required = ['snapshot', 'snapshot_checksum', 'policy', 'population_review'];
@@ -51,7 +60,7 @@ final class OpeningBundle
             if (!is_array($data['target_identity']) || !$data['target_identity'] || !is_string($data['freeze_id']) || $data['freeze_id'] === '') {
                 throw new RuntimeException('Executable opening target and freeze identity are missing.');
             }
-            if ($v2) {
+            if ($lineage) {
                 ProofSchema::openingTargetIdentity($data['target_identity']);
                 if (!is_string($data['source_capture_id']) || $data['source_capture_id'] === '' || strlen($data['source_capture_id']) > 128 || str_contains($data['source_capture_id'], "\0")) {
                     throw new RuntimeException('Exact source capture identity is required.');
@@ -82,11 +91,14 @@ final class OpeningBundle
                 throw new RuntimeException('Invalid source capture UTC.');
             }
             $captured = new \DateTimeImmutable($snapshot->capturedAt());
-            $cutoff = $captured->setTimezone(new \DateTimeZone($data['source_timezone']))->modify('-2 years')->format('Y-m-d H:i:s');
+            $localCapture = $captured->setTimezone(new \DateTimeZone($data['source_timezone']));
         } catch (\Throwable $e) {
             throw new RuntimeException('Invalid source capture clock.', previous: $e);
         }
-        if ($cutoff !== $data['activation_cutoff']) {
+        if ($activity && $data[$cutoffField] > $localCapture->format('Y-m-d H:i:s')) {
+            throw new RuntimeException('Activity cutoff is after the source capture.');
+        }
+        if (!$activity && $localCapture->modify('-2 years')->format('Y-m-d H:i:s') !== $data['activation_cutoff']) {
             throw new RuntimeException('Activation must use the frozen rolling two-year cutoff.');
         }
         $bundle->context();
@@ -112,6 +124,16 @@ final class OpeningBundle
     public function executable(): bool
     {
         return $this->data['purpose'] === 'billmanager-inactive-opening-bundle';
+    }
+
+    public function usesCaptureLineage(): bool
+    {
+        return $this->executable() && $this->data['schema_version'] >= 2;
+    }
+
+    public function eligibilityCutoffField(): string
+    {
+        return array_key_exists('activity_cutoff', $this->data) ? 'activity_cutoff' : 'login_cutoff';
     }
 
     public function accounts(): array
@@ -172,7 +194,7 @@ final class OpeningBundle
 
     private function controlKind(string $name): ?string
     {
-        if ($this->data['schema_version'] === 2 && in_array($name, [...self::CAPTURE_REFERENCES, 'freeze_receipt', 'freeze_signature', 'backup_acceptance', 'backup_signature', 'release', 'release_signature'], true)) {
+        if ($this->usesCaptureLineage() && in_array($name, [...self::CAPTURE_REFERENCES, 'freeze_receipt', 'freeze_signature', 'backup_acceptance', 'backup_signature', 'release', 'release_signature'], true)) {
             return in_array($name, ['capture_history', 'preparation_history'], true) ? 'history' : 'control';
         }
 
@@ -190,7 +212,8 @@ final class OpeningBundle
         if (!hash_equals($checksum['sha256'], $sidecar['sha256']) || trim($sidecar['bytes']) !== $reference['sha256']) {
             throw new RuntimeException('Opening snapshot checksum changed.');
         }
-        $identity = [$reference['sha256'], $this->data['source_identity'], $this->data['login_cutoff']];
+        $cutoffField = $this->eligibilityCutoffField();
+        $identity = [$reference['sha256'], $this->data['source_identity'], $this->data[$cutoffField], $cutoffField === 'activity_cutoff'];
         $cached = self::$parsedSnapshot;
         $same = $cached !== null && $cached['identity'] === $identity;
         // Revalidate the exact current bytes and their custody on every call.

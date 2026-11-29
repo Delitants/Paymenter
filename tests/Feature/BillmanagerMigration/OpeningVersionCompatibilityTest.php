@@ -3,6 +3,7 @@
 namespace Tests\Feature\BillmanagerMigration;
 
 use App\Models\AccountOpeningBatch;
+use App\Services\Accounts\OpeningEvidence;
 use App\Services\BillmanagerMigration\Opening\InactiveOpeningAuthority;
 use App\Services\BillmanagerMigration\Opening\OpeningBatchOperator;
 use App\Services\BillmanagerMigration\Opening\OpeningBundle;
@@ -98,6 +99,31 @@ class OpeningVersionCompatibilityTest extends TestCase
         $this->denied(fn () => (new InactiveOpeningAuthority($p['bundle'], $p['dir'] . '/approval.json', $p['dir'] . '/approval-signature.json', $p['process']))->assertApproved($p['evidence']));
         self::assertSame($v2Bytes, file_get_contents($p['bundle_path']));
         self::assertSame(0, DB::table('account_opening_receipts')->count());
+    }
+
+    public function test_activity_scoped_batch_and_receipt_bind_the_cutoff_and_keep_the_wallet_inactive(): void
+    {
+        $cutoff = '2022-01-01 00:00:00';
+        $p = CaptureProofFixture::ready(['activity_cutoff' => $cutoff, 'tables' => MigrationFixture::olderService()]);
+        self::assertSame(3, $p['data']['schema_version']);
+        self::assertSame($cutoff, $p['approval']['activity_cutoff']);
+        self::assertSame($cutoff, $p['bundle']->snapshot()->activityCutoff());
+
+        $changed = [...$p['approval'], 'activity_cutoff' => '2022-01-02 00:00:00', 'activation_cutoff' => '2022-01-02 00:00:00'];
+        $pair = ($p['sign'])('other-activity-cutoff', $changed);
+        $original = $p['evidence'];
+        $evidence = new OpeningEvidence($original->sourceSystem, $original->sourceAccount, $original->ownerId, $original->currency, $original->opening,
+            $original->limit, $original->snapshotHash, $original->policyHash, $pair['payload']['sha256'], false);
+        $authority = new InactiveOpeningAuthority($p['bundle'], $pair['payload']['path'], $pair['signature']['path'], $p['process']);
+        $this->denied(fn () => $authority->assertApproved($evidence));
+
+        (new OpeningBatchOperator)->apply($p['bundle'], $p['approval_path'], $p['signature_path']);
+        $rows = OpeningReceiptVerifier::committedRows($p['bundle'], AccountOpeningBatch::sole());
+        self::assertCount(2, $rows);
+        self::assertSame($p['history']['history_ref'], $rows[1]['fence_history']);
+        self::assertSame('sealed', (new OpeningReceiptVerifier)->verify($p['bundle'], AccountOpeningBatch::sole())['status']);
+        self::assertSame('12.3400', DB::table('account_wallets')->sole()->balance);
+        self::assertFalse((bool) DB::table('account_wallets')->sole()->active);
     }
 
     public function test_shared_snapshot_parse_still_checks_both_original_files(): void

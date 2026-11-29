@@ -59,11 +59,14 @@ final class ProofSchema
         }
         $capture = ['issued_at', 'freeze_id', 'source_capture_id', 'sequence', 'status', 'source_identity', 'runtime_target_identity', 'control_epoch_sha256', 'controlled_writers_fingerprint', 'incoming_payment_boundary_fingerprint', 'previous_lease_sha256', 'issued_monotonic_ns', 'expires_monotonic_ns'];
         $lineage = ['source_capture_id', 'control_epoch_sha256', 'capture_fence_sha256', 'capture_acceptance_sha256', 'preparation_history_sha256'];
+        $activity = ($purpose === 'account-opening-capture-acceptance' && $version === 2)
+            || ($purpose === 'billmanager-inactive-opening-approval' && $version === 3);
+        $cutoffField = $activity ? 'activity_cutoff' : 'login_cutoff';
         $extra = match ([$purpose, $version]) {
             ['account-opening-capture-fence', 1] => $capture,
-            ['account-opening-capture-acceptance', 1] => ['issued_at', 'freeze_id', 'source_capture_id', 'status', 'source_identity', 'runtime_target_identity', 'control_epoch_sha256', 'capture_fence_sha256', 'collector_receipt_sha256', 'capture_history_sha256', 'snapshot_sha256', 'source_population_fingerprint', 'login_cutoff', 'activation_cutoff', 'source_timezone'],
+            ['account-opening-capture-acceptance', 1], ['account-opening-capture-acceptance', 2] => ['issued_at', 'freeze_id', 'source_capture_id', 'status', 'source_identity', 'runtime_target_identity', 'control_epoch_sha256', 'capture_fence_sha256', 'collector_receipt_sha256', 'capture_history_sha256', 'snapshot_sha256', 'source_population_fingerprint', $cutoffField, 'activation_cutoff', 'source_timezone'],
             ['account-opening-fence', 2] => ['issued_at', 'freeze_id', 'sequence', 'status', 'source_identity', 'source_population_fingerprint', 'target_identity', 'target_baseline_sql_sha256', 'controlled_writers_fingerprint', 'incoming_payment_boundary_fingerprint', ...$lineage, 'previous_lease_sha256', 'issued_monotonic_ns', 'expires_monotonic_ns'],
-            ['billmanager-inactive-opening-approval', 2] => ['bundle_sha256', 'release_sha256', 'target_identity', 'baseline_sql_sha256', 'freeze_id', 'freeze_receipt_sha256', 'login_cutoff', 'activation_cutoff', 'policy_sha256', 'scope_fingerprint', 'accounts', 'capabilities', 'status', 'human_decision_sha256', ...$lineage],
+            ['billmanager-inactive-opening-approval', 2], ['billmanager-inactive-opening-approval', 3] => ['bundle_sha256', 'release_sha256', 'target_identity', 'baseline_sql_sha256', 'freeze_id', 'freeze_receipt_sha256', $cutoffField, 'activation_cutoff', 'policy_sha256', 'scope_fingerprint', 'accounts', 'capabilities', 'status', 'human_decision_sha256', ...$lineage],
             default => throw new RuntimeException('Unsupported attestation purpose or version.'),
         };
         self::keys($value, ['schema_version', 'purpose', 'issuer', 'not_before', 'expires_at', 'nonce', ...$extra]);
@@ -93,7 +96,7 @@ final class ProofSchema
             if ($value['status'] !== 'approved' || !is_array($value['accounts']) || !array_is_list($value['accounts']) || $value['capabilities'] !== ['inactive_opening']) {
                 throw new RuntimeException('An inactive-only human approval is required.');
             }
-            self::cutoffs($value);
+            self::cutoffs($value, $cutoffField);
 
             return;
         }
@@ -104,7 +107,7 @@ final class ProofSchema
             if ($value['status'] !== 'captured' || $expires->getTimestamp() - $before->getTimestamp() > 21600) {
                 throw new RuntimeException('Bounded completed capture acceptance is required.');
             }
-            self::cutoffs($value);
+            self::cutoffs($value, $cutoffField);
 
             return;
         }
@@ -319,15 +322,18 @@ final class ProofSchema
         }
     }
 
-    private static function cutoffs(array $value): void
+    private static function cutoffs(array $value, string $cutoffField): void
     {
-        foreach (['login_cutoff', 'activation_cutoff'] as $key) {
+        foreach ([$cutoffField, 'activation_cutoff'] as $key) {
             $date = is_string($value[$key]) ? DateTimeImmutable::createFromFormat('!Y-m-d H:i:s', $value[$key]) : false;
             if (!$date || $date->format('Y-m-d H:i:s') !== $value[$key]) {
                 throw new RuntimeException('Exact source-local proof cutoff is required.');
             }
         }
-        if ($value['activation_cutoff'] < $value['login_cutoff']) {
+        if ($cutoffField === 'activity_cutoff' && $value['activation_cutoff'] !== $value[$cutoffField]) {
+            throw new RuntimeException('Activation must use the approved activity cutoff.');
+        }
+        if ($value['activation_cutoff'] < $value[$cutoffField]) {
             throw new RuntimeException('Activation cannot expand retained population.');
         }
         if (array_key_exists('source_timezone', $value)) {

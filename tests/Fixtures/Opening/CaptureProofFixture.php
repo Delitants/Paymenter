@@ -13,9 +13,13 @@ final class CaptureProofFixture
     {
         $p = self::executable($overrides);
         $data = $p['data'];
-        $approval = json_decode(file_get_contents($p['dir'] . '/approval.json'), true, flags: JSON_THROW_ON_ERROR);
-        $approval['schema_version'] = 2;
-        $approval['nonce'] = 'fixture-v2-approval';
+        $approval = $p['approval_fields'] ?? json_decode(file_get_contents($p['dir'] . '/approval.json'), true, flags: JSON_THROW_ON_ERROR);
+        if ($data['schema_version'] === 3) {
+            $approval += ['purpose' => 'billmanager-inactive-opening-approval', 'issuer' => 'fixture-custodian',
+                'not_before' => gmdate('Y-m-d\TH:i:s\Z'), 'expires_at' => gmdate('Y-m-d\TH:i:s\Z', time() + 3600)];
+        }
+        $approval['schema_version'] = $data['schema_version'];
+        $approval['nonce'] = 'fixture-capture-linked-approval';
         if (isset($overrides['approval_seconds'])) {
             $approval['expires_at'] = gmdate('Y-m-d\TH:i:s\Z', time() + $overrides['approval_seconds']);
         }
@@ -87,13 +91,17 @@ final class CaptureProofFixture
     {
         $origin = time() - 30;
         $stamp = static fn (int $offset) => gmdate('Y-m-d\TH:i:s\Z', $origin + $offset);
-        $p = AcceptedFixture::make(captured: $stamp(2), heartbeat: false, realBackup: true, tables: $overrides['tables'] ?? []);
+        $activityCutoff = $overrides['activity_cutoff'] ?? null;
+        $p = AcceptedFixture::make(captured: $stamp(2), heartbeat: false, realBackup: true, tables: $overrides['tables'] ?? [], activityCutoff: $activityCutoff);
         $readyOffset = time() - $origin;
         $runtime = OpeningProcessContext::runtimeTargetIdentity();
         $target = $p['process']->targetIdentity();
         $scenario = $overrides['scenario'] ?? '';
+        $cutoff = $activityCutoff !== null && $scenario !== 'legacy_capture_for_activity'
+            ? ['schema_version' => 2, 'activity_cutoff' => $activityCutoff]
+            : ['login_cutoff' => $p['data']['login_cutoff'] ?? $activityCutoff];
         $acceptance = ['runtime_target_identity' => $runtime, 'snapshot_sha256' => $p['bundle']->snapshot()->checksum(), 'source_population_fingerprint' => $p['data']['references']['population_review']['sha256'],
-            'login_cutoff' => $p['data']['login_cutoff'], 'activation_cutoff' => $p['data']['activation_cutoff']];
+            ...$cutoff, 'activation_cutoff' => $p['data']['activation_cutoff']];
         $ready = ['target_identity' => $target, 'source_population_fingerprint' => $acceptance['source_population_fingerprint'], 'target_baseline_sql_sha256' => $p['data']['baseline_sql_sha256'],
             'issued_at' => $stamp($readyOffset), 'not_before' => $stamp($readyOffset), 'expires_at' => $stamp($readyOffset + 60),
             'issued_monotonic_ns' => (string) (1000000000 + $readyOffset * 1000000000), 'expires_monotonic_ns' => (string) (61000000000 + $readyOffset * 1000000000)];
@@ -130,6 +138,8 @@ final class CaptureProofFixture
             $acceptance['source_population_fingerprint'] = $ready['source_population_fingerprint'] = str_repeat('f', 64);
         } elseif ($scenario === 'source_identity') {
             $acceptance['source_identity'] = 'different.example.invalid';
+        } elseif ($scenario === 'activity_cutoff') {
+            $acceptance['activity_cutoff'] = $acceptance['activation_cutoff'] = '2022-01-02 00:00:00';
         } elseif ($scenario === 'login_cutoff' || $scenario === 'activation_cutoff') {
             $acceptance[$scenario] = '2024-01-02 00:00:00';
         }
@@ -138,8 +148,8 @@ final class CaptureProofFixture
             'preparation_prefix_length' => $scenario === 'preparation_prefix' ? 1 : 2]);
         $sign = $h['records']['sign'];
         $read = static fn ($path) => json_decode(file_get_contents($path), true, flags: JSON_THROW_ON_ERROR);
-        $release = $sign('release', $read($p['bundle']->reference('release')));
-        $backupValue = $read($p['bundle']->reference('backup_acceptance'));
+        $release = $sign('release', $read($p['data']['references']['release']['path']));
+        $backupValue = $read($p['data']['references']['backup_acceptance']['path']);
         $backup = $sign('backup', [...$backupValue, 'release_sha256' => $release['payload']['sha256']]);
         $refs = $p['data']['references'];
         foreach (['release' => $release['payload'], 'release_signature' => $release['signature'], 'backup_acceptance' => $backup['payload'], 'backup_signature' => $backup['signature'],
@@ -148,7 +158,7 @@ final class CaptureProofFixture
             'freeze_receipt' => $h['records']['first_ready_ref'], 'freeze_signature' => $h['records']['first_ready_signature_ref']] as $name => $ref) {
             $refs[$name] = $ref;
         }
-        $data = [...$p['data'], 'schema_version' => 2, 'references' => $refs, 'release_sha256' => $release['payload']['sha256'], 'freeze_receipt_sha256' => $refs['freeze_receipt']['sha256'],
+        $data = [...$p['data'], 'schema_version' => $activityCutoff === null ? 2 : 3, 'references' => $refs, 'release_sha256' => $release['payload']['sha256'], 'freeze_receipt_sha256' => $refs['freeze_receipt']['sha256'],
             'source_capture_id' => 'fixture-capture', 'control_epoch_sha256' => $refs['control_epoch']['sha256'], 'capture_fence_sha256' => $refs['capture_fence']['sha256'],
             'capture_acceptance_sha256' => $refs['capture_acceptance']['sha256'], 'preparation_history_sha256' => $refs['preparation_history']['sha256']];
         if (in_array($scenario, ['observer_boot_id', 'control_profile'], true)) {
@@ -220,6 +230,9 @@ final class CaptureProofFixture
         $historyValue = ['schema_version' => 1, 'purpose' => 'account-opening-lease-history', 'leases' => $leases];
         $captureHistory = $write('capture-history', $historyValue);
         $preparationHistory = $write('preparation-history', [...$historyValue, 'leases' => array_slice($leases, 0, $overrides['preparation_prefix_length'] ?? 2)]);
+        if (($overrides['acceptance']['schema_version'] ?? 1) === 2) {
+            unset($base['acceptance']['login_cutoff']);
+        }
         $acceptance = $sign('acceptance', array_replace($base['acceptance'], ['issued_at' => gmdate('Y-m-d\TH:i:s\Z', $origin + 15), 'not_before' => gmdate('Y-m-d\TH:i:s\Z', $origin + 15), 'expires_at' => gmdate('Y-m-d\TH:i:s\Z', $origin + 21615),
             'control_epoch_sha256' => $epoch['sha256'], 'capture_fence_sha256' => $leases[0]['payload']['sha256'], 'collector_receipt_sha256' => $collector['sha256'],
             'capture_history_sha256' => $captureHistory['sha256']], $overrides['acceptance'] ?? []));

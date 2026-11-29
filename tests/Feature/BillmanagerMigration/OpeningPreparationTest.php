@@ -70,6 +70,51 @@ class OpeningPreparationTest extends TestCase
         $this->denied(fn () => (new OpeningPreparation)->prepare(OpeningBundle::load($p['path'])));
     }
 
+    public function test_activity_preparation_includes_an_older_active_service_without_a_recent_login(): void
+    {
+        $cutoff = '2022-01-01 00:00:00';
+        $p = MigrationFixture::input(MigrationFixture::olderService(), activityCutoff: $cutoff);
+        $before = (new OpeningTargetState)->capture();
+        $report = (new OpeningPreparation)->prepare(OpeningBundle::load($p['path']));
+        self::assertSame($cutoff, $report['activity_cutoff']);
+        self::assertSame($cutoff, $report['activation_cutoff']);
+        self::assertSame(['candidate' => 1, 'blocked' => 0, 'excluded' => 0], $report['counts']);
+        self::assertSame('12.3500', $report['accounts'][0]['effective_opening']);
+        self::assertFalse($report['application_authorized']);
+        self::assertSame($before, (new OpeningTargetState)->capture());
+    }
+
+    public function test_activity_eligibility_keeps_a_disabled_source_owner_held(): void
+    {
+        $p = MigrationFixture::input(MigrationFixture::olderService('off'), activityCutoff: '2022-01-01 00:00:00');
+        $before = (new OpeningTargetState)->capture();
+        $report = (new OpeningPreparation)->prepare(OpeningBundle::load($p['path']));
+        self::assertSame(['candidate' => 0, 'blocked' => 1, 'excluded' => 0], $report['counts']);
+        self::assertSame(['source_owner_disabled'], $report['accounts'][0]['blocked_reasons']);
+        self::assertSame($before, (new OpeningTargetState)->capture());
+    }
+
+    public function test_activity_preparation_rejects_cutoff_and_population_drift(): void
+    {
+        $p = MigrationFixture::input(MigrationFixture::olderService(), activityCutoff: '2022-01-01 00:00:00');
+        $before = (new OpeningTargetState)->capture();
+        $input = [...$p['input'], 'activation_cutoff' => '2023-01-01 00:00:00'];
+        MigrationFixture::writeInput($p['path'], $input);
+        $this->denied(fn () => OpeningBundle::load($p['path']));
+
+        $input = $p['input'];
+        $path = $input['references']['population_review']['path'];
+        $population = json_decode(file_get_contents($path), true, flags: JSON_THROW_ON_ERROR);
+        foreach ([[], ['11', '11'], (object) ['11']] as $invalidMembers) {
+            $population['eligible_source_user_ids'] = $invalidMembers;
+            ProofFactory::write($path, json_encode($population, JSON_THROW_ON_ERROR));
+            $input['references']['population_review']['sha256'] = hash_file('sha256', $path);
+            MigrationFixture::writeInput($p['path'], $input);
+            $this->denied(fn () => (new OpeningPreparation)->prepare(OpeningBundle::load($p['path'])));
+        }
+        self::assertSame($before, (new OpeningTargetState)->capture());
+    }
+
     public function test_preparation_refuses_changed_holds_before_returning_a_report(): void
     {
         $p = MigrationFixture::input();

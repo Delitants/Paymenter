@@ -59,7 +59,7 @@ final class OpeningBatchOperator
             $this->authority->assertApproved($firstEvidence);
             $journal = new OpeningAttemptJournal($this->authority->grantHash());
             $baseline = $this->baseline = StrictProofJson::decode(PrivateProofFile::read($bundle->reference('target_inventory'), 0)['bytes']);
-            $version2 = $bundle->data()['schema_version'] === 2;
+            $usesCaptureLineage = $bundle->usesCaptureLineage();
             $state = $this->targetState = new OpeningTargetState;
             if ($baseline['schema_version'] === 2) {
                 $state->lockArchives();
@@ -90,7 +90,7 @@ final class OpeningBatchOperator
             $replayed = $verified['committed'];
             foreach (OpeningReceiptVerifier::committedRows($bundle, $this->batch) as $row) {
                 if (isset($row['fence'])) {
-                    if ($bundle->data()['schema_version'] === 2) {
+                    if ($usesCaptureLineage) {
                         $this->authority->assertRecordedFenceNotBefore($row['fence'], $row['fence_history']);
                     } else {
                         $this->authority->assertFenceNotBefore($row['fence']);
@@ -102,7 +102,7 @@ final class OpeningBatchOperator
                 $state->assertExpected($baseline, $rows);
                 $this->account = OpeningReceiptVerifier::evidence($bundle, $this->batch, $account);
                 $existing = array_filter(array_slice($rows, 1), fn ($row) => $row['receipt_row']['source_account'] === $account['source_account'] && $row['receipt_row']['currency'] === $account['currency']);
-                if (!$version2 || $existing) {
+                if (!$usesCaptureLineage || $existing) {
                     $this->authority->assertApproved($this->account);
                 }
                 if ($existing) {
@@ -110,12 +110,12 @@ final class OpeningBatchOperator
 
                     continue;
                 }
-                if (!$version2) {
+                if (!$usesCaptureLineage) {
                     $this->attempt = $journal->begin($bundle, $this->account);
                 }
                 try {
-                    $this->authority->duringAccount($this->account, function ($permit) use ($store, $baseline, $state, $bundle, $journal, $version2) {
-                        if ($version2) {
+                    $this->authority->duringAccount($this->account, function ($permit) use ($store, $baseline, $state, $bundle, $journal, $usesCaptureLineage) {
+                        if ($usesCaptureLineage) {
                             // The locked account has already passed full approval.
                             // Persist the attempt before allocating any opening rows.
                             $this->attempt = $journal->begin($bundle, $this->account);
@@ -128,7 +128,7 @@ final class OpeningBatchOperator
                         $before = $credit ? (array) $credit : null;
                         $wallet = (new WalletLedger)->initializeHeldInactive($this->account, $this->authority, $permit);
                         $store->append($this->batch, $this->account, $wallet, $before, $permit);
-                        if (!$version2) {
+                        if (!$usesCaptureLineage) {
                             $state->assertExpected($baseline, $store->committed($this->batch));
                             $this->authority->assertFenceCurrent();
                         }
@@ -262,7 +262,7 @@ final class OpeningBatchOperator
         if (count($matches) !== 1) {
             throw new RuntimeException('An opening must commit with its exact durable receipt.');
         }
-        if ($scope->bundle->data()['schema_version'] === 2) {
+        if ($scope->bundle->usesCaptureLineage()) {
             $scope->targetState->assertExpected($scope->baseline, $rows);
             $row = array_values($matches)[0];
             $authority->assertRecordedFenceNotBefore($row['fence'], $row['fence_history']);

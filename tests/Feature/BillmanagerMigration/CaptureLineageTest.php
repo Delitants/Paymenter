@@ -12,6 +12,7 @@ use PHPUnit\Framework\Attributes\Group;
 use RuntimeException;
 use Tests\Concerns\UsesCommittedDatabase;
 use Tests\Fixtures\Opening\CaptureProofFixture;
+use Tests\Fixtures\Opening\MigrationFixture;
 use Tests\Fixtures\Opening\ProofFactory;
 use Tests\TestCase;
 
@@ -76,6 +77,15 @@ class CaptureLineageTest extends TestCase
         self::assertSame($p['bundle']->snapshot()->capturedAt(), $lineage['collector']['snapshot_captured_at']);
         self::assertSame($p['data']['activation_cutoff'], $lineage['acceptance']['activation_cutoff']);
         self::assertSame(0, DB::table('account_wallets')->count());
+    }
+
+    public function test_signed_capture_must_use_the_same_activity_rule_and_cutoff(): void
+    {
+        foreach (['legacy_capture_for_activity', 'activity_cutoff'] as $scenario) {
+            $p = $this->fixture(['activity_cutoff' => '2022-01-01 00:00:00',
+                'tables' => MigrationFixture::olderService(), 'scenario' => $scenario]);
+            $this->denied($p, fn () => $this->verify($p));
+        }
     }
 
     public function test_collector_uses_each_hosts_own_clock_bracket(): void

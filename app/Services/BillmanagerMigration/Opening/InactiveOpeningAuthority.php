@@ -92,7 +92,7 @@ final class InactiveOpeningAuthority implements OpeningAuthority
     {
         $this->process->assertCurrent();
         $this->bundle->assertCurrent();
-        if ($this->bundle->data()['schema_version'] === 2) {
+        if ($this->bundle->usesCaptureLineage()) {
             $graph = new ControlProofGraph;
             $payload = $graph->read($this->bundle->referenceRecord('release'), 'control');
             $signature = StrictProofJson::decode($graph->read($this->bundle->referenceRecord('release_signature'), 'control')['bytes']);
@@ -110,7 +110,7 @@ final class InactiveOpeningAuthority implements OpeningAuthority
 
     public function assertFenceCurrent(): void
     {
-        if ($this->bundle->data()['schema_version'] === 2) {
+        if ($this->bundle->usesCaptureLineage()) {
             if ($this->current !== null) {
                 $this->assertScope($this->current);
             }
@@ -234,8 +234,8 @@ final class InactiveOpeningAuthority implements OpeningAuthority
 
     public function assertRecordedFenceNotBefore(array $priorFence, array $priorHistoryRef): void
     {
-        if ($this->bundle->data()['schema_version'] !== 2) {
-            throw new RuntimeException('Recorded custody history is available only for v2 batches.');
+        if (!$this->bundle->usesCaptureLineage()) {
+            throw new RuntimeException('Recorded custody history requires a capture-linked batch.');
         }
         $prior = $this->historyVerifier->verifyHistory($priorHistoryRef, new ControlProofGraph, $this->trust());
         $head = $prior['entries'][array_key_last($prior['entries'])];
@@ -261,7 +261,7 @@ final class InactiveOpeningAuthority implements OpeningAuthority
     {
         $this->assertAcceptedRelease();
         $verification = null;
-        if ($this->bundle->data()['schema_version'] === 2) {
+        if ($this->bundle->usesCaptureLineage()) {
             $verification = $this->assertFenceV2();
         } else {
             $this->assertFenceCurrent();
@@ -306,12 +306,12 @@ final class InactiveOpeningAuthority implements OpeningAuthority
             $evidence->grantHash !== $current['sha256'] || $evidence->snapshotHash !== $this->bundle->snapshot()->checksum() || $evidence->policyHash !== $data['policy_sha256']) {
             throw new RuntimeException('An external exact inactive opening approval is required.');
         }
-        foreach (['release_sha256', 'target_identity', 'baseline_sql_sha256', 'freeze_id', 'freeze_receipt_sha256', 'login_cutoff', 'activation_cutoff', 'policy_sha256', 'scope_fingerprint'] as $key) {
+        foreach (['release_sha256', 'target_identity', 'baseline_sql_sha256', 'freeze_id', 'freeze_receipt_sha256', $this->bundle->eligibilityCutoffField(), 'activation_cutoff', 'policy_sha256', 'scope_fingerprint'] as $key) {
             if ($approval[$key] !== $data[$key]) {
                 throw new RuntimeException('Opening approval scope or lineage changed.');
             }
         }
-        if ($data['schema_version'] === 2) {
+        if ($this->bundle->usesCaptureLineage()) {
             foreach (['source_capture_id', 'control_epoch_sha256', 'capture_fence_sha256', 'capture_acceptance_sha256', 'preparation_history_sha256'] as $key) {
                 if ($approval[$key] !== $data[$key]) {
                     throw new RuntimeException('Human approval capture lineage changed.');
@@ -328,7 +328,7 @@ final class InactiveOpeningAuthority implements OpeningAuthority
         if ($this->current !== null) {
             throw new RuntimeException('Nested opening authority is denied.');
         }
-        if ($this->bundle->data()['schema_version'] === 1) {
+        if (!$this->bundle->usesCaptureLineage()) {
             $this->assertApproved($evidence);
         }
         $container = app();
@@ -372,7 +372,7 @@ final class InactiveOpeningAuthority implements OpeningAuthority
                         $this->verifyApproval($evidence);
                     }
                     $this->assertFenceCurrent();
-                    if ($this->bundle->data()['schema_version'] === 2) {
+                    if ($this->bundle->usesCaptureLineage()) {
                         $this->assertFinancialApprovalCurrent($evidence);
                         if ($this->now() >= ProofSchema::date($this->lastFence['expires_at'])) {
                             throw new RuntimeException('Readiness expired before account commit.');

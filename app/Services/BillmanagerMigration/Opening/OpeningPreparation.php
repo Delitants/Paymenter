@@ -28,24 +28,29 @@ final class OpeningPreparation
 
     private function prepareInternal(OpeningBundle $bundle, bool $initial): array
     {
+        $data = $bundle->data();
+        $cutoffField = $bundle->eligibilityCutoffField();
         if ($bundle->executable()) {
             $input = OpeningBundle::load($bundle->reference('preparation_input'));
             if ($input->executable()) {
                 throw new RuntimeException('Preparation input cannot be executable.');
             }
+            if ($input->eligibilityCutoffField() !== $cutoffField) {
+                throw new RuntimeException('Executable eligibility rule changed.');
+            }
             $report = $this->prepareInternal($input, $initial);
             $stored = StrictProofJson::decode(PrivateProofFile::read($bundle->reference('preparation'), 0)['bytes']);
             $candidates = array_values(array_filter($report['accounts'], fn ($row) => $row['disposition'] === 'candidate'));
-            if (CanonicalPolicy::bytes($stored) !== CanonicalPolicy::bytes($report) || CanonicalPolicy::bytes($bundle->accounts()) !== CanonicalPolicy::bytes($candidates) || $bundle->data()['scope_fingerprint'] !== hash('sha256', CanonicalPolicy::bytes($candidates))) {
+            if (CanonicalPolicy::bytes($stored) !== CanonicalPolicy::bytes($report) || CanonicalPolicy::bytes($bundle->accounts()) !== CanonicalPolicy::bytes($candidates) || $data['scope_fingerprint'] !== hash('sha256', CanonicalPolicy::bytes($candidates))) {
                 throw new RuntimeException('Executable preparation or reviewed scope changed.');
             }
-            foreach (['source_identity', 'login_cutoff', 'activation_cutoff', 'source_timezone', 'import_id'] as $key) {
-                if ($input->data()[$key] !== $bundle->data()[$key]) {
+            foreach (['source_identity', $cutoffField, 'activation_cutoff', 'source_timezone', 'import_id'] as $key) {
+                if ($input->data()[$key] !== $data[$key]) {
                     throw new RuntimeException('Executable input lineage changed.');
                 }
             }
             foreach (['snapshot', 'snapshot_checksum', 'policy', 'population_review'] as $name) {
-                if ($input->data()['references'][$name] !== $bundle->data()['references'][$name]) {
+                if ($input->data()['references'][$name] !== $data['references'][$name]) {
                     throw new RuntimeException('Executable evidence lineage changed.');
                 }
             }
@@ -53,18 +58,38 @@ final class OpeningPreparation
             return $report;
         }
         $snapshot = $bundle->snapshot();
-        $data = $bundle->data();
+        $activity = $snapshot->hasActivityScope();
         $policy = $bundle->policy();
         $context = $bundle->context();
         $preview = (new BalancePreview)->prepare($snapshot, $context, $data['activation_cutoff'], 'preserve');
-        $population = StrictProofJson::decode(PrivateProofFile::read($bundle->reference('population_review'), 0)['bytes']);
-        ProofSchema::keys($population, ['schema_version', 'purpose', 'source_identity', 'snapshot_sha256', 'activation_cutoff', 'selected_account_ids', 'eligible_account_ids', 'eligible_source_user_ids']);
+        $populationBytes = PrivateProofFile::read($bundle->reference('population_review'), 0)['bytes'];
+        $population = StrictProofJson::decode($populationBytes);
+        $idLists = ['selected_account_ids', 'eligible_account_ids', 'eligible_source_user_ids'];
+        ProofSchema::keys($population, ['schema_version', 'purpose', 'source_identity', 'snapshot_sha256', 'activation_cutoff', ...$idLists, ...($activity ? ['activity_cutoff'] : [])]);
+        if ($activity) {
+            // The associative proof decoder cannot distinguish an array from a
+            // JSON object with sequential numeric keys.
+            $source = json_decode($populationBytes, flags: JSON_THROW_ON_ERROR);
+            foreach ($idLists as $field) {
+                $ids = $source->{$field};
+                if (!is_array($ids)) {
+                    throw new RuntimeException('Activity population IDs must be lists.');
+                }
+                $seen = [];
+                foreach ($ids as $id) {
+                    if (!is_string($id) || !preg_match('/^[1-9][0-9]*$/D', $id) || isset($seen[$id])) {
+                        throw new RuntimeException('Activity population IDs must be unique source identifiers.');
+                    }
+                    $seen[$id] = true;
+                }
+            }
+        }
         $eligibleAccounts = [];
         $eligibleUsers = [];
         $usersByAccount = [];
         foreach ($snapshot->rows('users') as $user) {
             $usersByAccount[(string) $user['account']][] = $user;
-            if ($user['last_login'] >= $data['activation_cutoff']) {
+            if ($activity || $user['last_login'] >= $data['activation_cutoff']) {
                 $eligibleAccounts[] = (string) $user['account'];
                 $eligibleUsers[] = (string) $user['id'];
             }
@@ -75,8 +100,9 @@ final class OpeningPreparation
 
             return $values;
         };
-        if ($population['schema_version'] !== 1 || $population['purpose'] !== 'opening-population-review' || $population['source_identity'] !== $snapshot->sourceHost() ||
+        if ($population['schema_version'] !== ($activity ? 2 : 1) || $population['purpose'] !== 'opening-population-review' || $population['source_identity'] !== $snapshot->sourceHost() ||
             $population['snapshot_sha256'] !== $snapshot->checksum() || $population['activation_cutoff'] !== $data['activation_cutoff'] ||
+            ($activity && $population['activity_cutoff'] !== $data[$cutoffField]) ||
             $sorted($population['selected_account_ids']) !== $sorted(array_map('strval', array_column($snapshot->rows('accounts'), 'id'))) ||
             $sorted($population['eligible_account_ids']) !== $sorted($eligibleAccounts) || $sorted($population['eligible_source_user_ids']) !== $sorted($eligibleUsers)) {
             throw new RuntimeException('Complete frozen source population requires reconciliation.');
@@ -90,15 +116,17 @@ final class OpeningPreparation
             $expectedScope[] = ['source_account' => $row['source_account_id'], 'owner_id' => $row['owner_user_id'], 'members' => $row['member_user_ids'], 'currency' => $row['currency'],
                 'opening' => $row['exact_amount'], 'limit' => $row['credit_limit'], 'reviewed_reasons' => $row['review_reasons']];
             $reasons = array_values(array_diff($row['review_reasons'], $policy['reviewed_reasons']));
-            $ownerRecent = false;
-            foreach ($users as $user) {
-                if ($context->mappedId('users', (string) $user['id']) === $row['owner_user_id'] && $user['last_login'] >= $data['activation_cutoff']) {
-                    $ownerRecent = true;
-                    break;
+            if (!$activity) {
+                $ownerRecent = false;
+                foreach ($users as $user) {
+                    if ($context->mappedId('users', (string) $user['id']) === $row['owner_user_id'] && $user['last_login'] >= $data['activation_cutoff']) {
+                        $ownerRecent = true;
+                        break;
+                    }
                 }
-            }
-            if (!$ownerRecent) {
-                $reasons[] = 'owner_outside_activation_window';
+                if (!$ownerRecent) {
+                    $reasons[] = 'owner_outside_activation_window';
+                }
             }
             if (!in_array($row['currency'], $policy['currencies'], true)) {
                 $reasons[] = 'unsupported_currency';
@@ -140,9 +168,9 @@ final class OpeningPreparation
             throw new RuntimeException('Migration holds changed during opening preparation.');
         }
 
-        return ['schema_version' => 1, 'purpose' => 'inactive-opening-preparation', 'application_authorized' => false, 'source_identity' => $data['source_identity'],
+        return ['schema_version' => $activity ? 2 : 1, 'purpose' => 'inactive-opening-preparation', 'application_authorized' => false, 'source_identity' => $data['source_identity'],
             'snapshot_sha256' => $snapshot->checksum(), 'input_sha256' => $bundle->digest(), 'population_fingerprint' => hash_file('sha256', $bundle->reference('population_review')),
-            'policy_sha256' => hash('sha256', CanonicalPolicy::bytes($policy)), 'login_cutoff' => $data['login_cutoff'], 'activation_cutoff' => $data['activation_cutoff'],
+            'policy_sha256' => hash('sha256', CanonicalPolicy::bytes($policy)), $cutoffField => $data[$cutoffField], 'activation_cutoff' => $data['activation_cutoff'],
             'import_id' => $data['import_id'], 'counts' => $counts, 'accounts' => $accounts];
     }
 

@@ -15,11 +15,11 @@ use Illuminate\Support\Facades\DB;
 /** Generated, fictional external-custodian proofs; never a product approval API. */
 final class AcceptedFixture
 {
-    public static function make(string $opening = '12.3400', string $limit = '0.0000', ?string $captured = null, bool $heartbeat = true, bool $realBackup = false, array $tables = [], int $inventoryVersion = 1): array
+    public static function make(string $opening = '12.3400', string $limit = '0.0000', ?string $captured = null, bool $heartbeat = true, bool $realBackup = false, array $tables = [], int $inventoryVersion = 1, ?string $activityCutoff = null): array
     {
         $openedAt = gmdate('Y-m-d\TH:i:s\Z');
         $captured ??= $openedAt;
-        $p = MigrationFixture::input(array_replace(['subaccounts' => [['id' => '31', 'account' => '10', 'currency' => '1', 'balance' => $opening, 'creditlimit' => $limit, 'allowpostpaid' => 'off', 'active' => 'on']]], $tables), $captured, (new \DateTimeImmutable($captured))->modify('-2 years')->format('Y-m-d H:i:s'));
+        $p = MigrationFixture::input(array_replace(['subaccounts' => [['id' => '31', 'account' => '10', 'currency' => '1', 'balance' => $opening, 'creditlimit' => $limit, 'allowpostpaid' => 'off', 'active' => 'on']]], $tables), $captured, (new \DateTimeImmutable($captured))->modify('-2 years')->format('Y-m-d H:i:s'), $activityCutoff);
         $dir = $p['dir'];
         $process = OpeningProcessContext::capture();
         $target = $process->targetIdentity();
@@ -69,8 +69,18 @@ final class AcceptedFixture
             $refs[$name] = ['path' => $dir . '/' . $file, 'sha256' => hash_file('sha256', $dir . '/' . $file)];
         }
         $data = [...$p['input'], 'purpose' => 'billmanager-inactive-opening-bundle', 'scope' => $scope, 'references' => $refs, 'target_identity' => $target, 'baseline_sql_sha256' => $baseline, 'release_sha256' => $release, 'freeze_id' => 'fixture-freeze', 'freeze_receipt_sha256' => hash_file('sha256', $dir . '/fence.json'), 'policy_sha256' => $report['policy_sha256'], 'scope_fingerprint' => hash('sha256', CanonicalPolicy::bytes($scope))];
+        $cutoff = $activityCutoff === null ? ['login_cutoff' => $data['login_cutoff']] : ['activity_cutoff' => $activityCutoff];
+        $approval = ['release_sha256' => $release, 'target_identity' => $target, 'baseline_sql_sha256' => $baseline, 'freeze_id' => $data['freeze_id'],
+            'freeze_receipt_sha256' => $data['freeze_receipt_sha256'], ...$cutoff, 'activation_cutoff' => $data['activation_cutoff'],
+            'policy_sha256' => $data['policy_sha256'], 'scope_fingerprint' => $data['scope_fingerprint'], 'accounts' => $scope,
+            'capabilities' => ['inactive_opening'], 'status' => 'approved', 'human_decision_sha256' => str_repeat('b', 64)];
+        if ($activityCutoff !== null) {
+            // CaptureProofFixture adds the required capture history before constructing an executable bundle.
+            return [...$p, 'bundle' => $input, 'data' => $data, 'approval_fields' => $approval, 'process' => $process];
+        }
+
         $write('bundle', $data);
-        $sign('approval', 'billmanager-inactive-opening-approval', ['bundle_sha256' => hash_file('sha256', $dir . '/bundle.json'), 'release_sha256' => $release, 'target_identity' => $target, 'baseline_sql_sha256' => $baseline, 'freeze_id' => $data['freeze_id'], 'freeze_receipt_sha256' => $data['freeze_receipt_sha256'], 'login_cutoff' => $data['login_cutoff'], 'activation_cutoff' => $data['activation_cutoff'], 'policy_sha256' => $data['policy_sha256'], 'scope_fingerprint' => $data['scope_fingerprint'], 'accounts' => $scope, 'capabilities' => ['inactive_opening'], 'status' => 'approved', 'human_decision_sha256' => str_repeat('b', 64)]);
+        $sign('approval', 'billmanager-inactive-opening-approval', ['bundle_sha256' => hash_file('sha256', $dir . '/bundle.json'), ...$approval]);
         config(['account-opening.fence_index_path' => null, 'account-opening.trust_path' => $dir . '/trust.json', 'account-opening.fence_path' => $dir . '/live-fence.json', 'account-opening.fence_signature_path' => $dir . '/live-fence-signature.json']);
         if ($heartbeat) {
             if (!function_exists('pcntl_fork')) {

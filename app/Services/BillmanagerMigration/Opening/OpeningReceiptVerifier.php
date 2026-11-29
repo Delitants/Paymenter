@@ -57,7 +57,7 @@ final class OpeningReceiptVerifier
         $lineage = null;
         $originals = null;
         $trustPath = null;
-        if ($bundle->data()['schema_version'] === 2 && $receipts->isNotEmpty()) {
+        if ($bundle->usesCaptureLineage() && $receipts->isNotEmpty()) {
             $trustPath = config('account-opening.trust_path');
             if (!is_string($trustPath) || $trustPath === '') {
                 throw new RuntimeException('Original fence verification trust is required.');
@@ -126,7 +126,7 @@ final class OpeningReceiptVerifier
                 ? self::historicalFence($bundle, $delta['fence_proof'])
                 : self::historicalFenceV2($delta['fence_proof'], $lineage, clone $originals, $trustPath, $historyVerifier);
             $row = ['batch_row' => $batchRaw, 'receipt_row' => $raw, 'wallet_row' => $delta['wallet_row'], 'credit_before' => $delta['credit_before'], 'credit_after' => $delta['credit_after'], 'attempts' => $attempts, 'fence' => $fence];
-            if ($bundle->data()['schema_version'] === 2) {
+            if ($bundle->usesCaptureLineage()) {
                 $created = \DateTimeImmutable::createFromFormat('!Y-m-d H:i:s', $raw['created_at'], new \DateTimeZone('UTC'));
                 if (!$created || $created->format('Y-m-d H:i:s') !== $raw['created_at'] || $created < ProofSchema::date($fence['issued_at']) || $created >= ProofSchema::date($fence['expires_at'])) {
                     throw new RuntimeException('Receipt creation is outside its recorded readiness interval.');

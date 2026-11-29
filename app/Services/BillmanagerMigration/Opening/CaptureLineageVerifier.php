@@ -13,8 +13,8 @@ final class CaptureLineageVerifier
     public static function verify(OpeningBundle $bundle, ControlProofGraph $graph, string $trustPath): array
     {
         $data = $bundle->data();
-        if (!$bundle->executable() || $data['schema_version'] !== 2) {
-            throw new RuntimeException('Static capture lineage requires an executable v2 bundle.');
+        if (!$bundle->usesCaptureLineage()) {
+            throw new RuntimeException('Static verification requires a capture-linked executable bundle.');
         }
         $read = static fn (string $name, string $kind = 'control') => $graph->read($bundle->referenceRecord($name), $kind);
         $trustFile = PrivateProofFile::read($trustPath, 0);
@@ -29,6 +29,10 @@ final class CaptureLineageVerifier
         $acceptance = StrictProofJson::decode($acceptanceFile['bytes']);
         $acceptanceSignature = StrictProofJson::decode($read('capture_acceptance_signature')['bytes']);
         $acceptance = SignedAttestation::verifyBytes($acceptanceFile['bytes'], $acceptanceSignature, 'account-opening-capture-acceptance', $trust, ProofSchema::date($acceptance['issued_at'] ?? null));
+        $cutoffField = $bundle->eligibilityCutoffField();
+        if ($acceptance['schema_version'] !== ($cutoffField === 'activity_cutoff' ? 2 : 1)) {
+            throw new RuntimeException('Capture acceptance and bundle eligibility rules differ.');
+        }
         if ($data['control_epoch_sha256'] !== $epochFile['sha256'] || $data['capture_acceptance_sha256'] !== $acceptanceFile['sha256'] ||
             $acceptance['control_epoch_sha256'] !== $epochFile['sha256'] || $acceptance['collector_receipt_sha256'] !== $collectorFile['sha256'] || $collector['control_epoch_sha256'] !== $epochFile['sha256']) {
             throw new RuntimeException('Capture epoch, collector or acceptance original bytes changed.');
@@ -85,7 +89,7 @@ final class CaptureLineageVerifier
             $acceptance['source_population_fingerprint'] !== $population['sha256'] || $facts['population_fingerprint'] !== $population['sha256'] || $facts['snapshot_sha256'] !== $snapshot->checksum() || $facts['import_id'] !== $data['import_id']) {
             throw new RuntimeException('Completed capture does not match the exact native import and population.');
         }
-        foreach (['login_cutoff', 'activation_cutoff', 'source_timezone'] as $key) {
+        foreach ([$cutoffField, 'activation_cutoff', 'source_timezone'] as $key) {
             if ($acceptance[$key] !== $data[$key]) {
                 throw new RuntimeException('Capture cutoffs or source timezone changed.');
             }
