@@ -2,6 +2,22 @@
 
         @if(empty($credentials))
             <p class="mt-4">{{ __('No VM credentials have been saved for this service.') }}</p>
+        @elseif(isset($credentials['hosting_username']))
+            <dl class="grid gap-4 mt-4">
+                <div>
+                    <dt class="font-semibold">{{ __('Hosting panel') }}</dt>
+                    <dd><a href="{{ $credentials['hosting_panel_url'] }}" target="_blank" rel="noopener noreferrer"
+                           class="text-primary underline">{{ __('Open ISPmanager') }}</a></dd>
+                </div>
+                <div>
+                    <dt class="font-semibold">{{ __('Username') }}</dt>
+                    <dd class="break-all font-mono">{{ $credentials['hosting_username'] }}</dd>
+                </div>
+            </dl>
+            <details class="mt-4">
+                <summary class="cursor-pointer text-primary">{{ __('Show saved password') }}</summary>
+                <p class="font-mono break-all mt-2">{{ $credentials['hosting_password'] }}</p>
+            </details>
         @else
             <dl class="grid gap-4 mt-4">
                 @php($ipv6 = isset($credentials['assigned_ipv6_list']) ? ['assigned_ipv6_list' => 'IPv6 addresses'] : ['assigned_ipv6' => 'IPv6 address'])

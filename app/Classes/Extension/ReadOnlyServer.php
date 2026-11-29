@@ -15,7 +15,7 @@ abstract class ReadOnlyServer extends Server
         throw new RuntimeException(class_basename(static::class) . ' requires an operator for ' . $operation . '; automated lifecycle operations are unavailable');
     }
 
-    public function createServer(Service $service, $settings = [], $properties = []): never
+    public function createServer(Service $service, $settings = [], $properties = []): array
     {
         $this->unavailable($service, 'create');
     }

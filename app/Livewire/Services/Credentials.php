@@ -31,7 +31,7 @@ class Credentials extends Component
         $this->authorize('update', $this->service);
 
         return view('services.credentials')->layoutData([
-            'title' => 'VM Credentials',
+            'title' => isset($this->credentials['hosting_username']) ? 'Hosting credentials' : 'VM Credentials',
             'sidebar' => true,
         ]);
     }

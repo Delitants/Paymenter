@@ -11,6 +11,7 @@ use App\Services\Providers\XmlResponse;
 use Illuminate\Contracts\Cache\LockTimeoutException;
 use Illuminate\Contracts\Encryption\DecryptException;
 use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\Crypt;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Gate;
 use Illuminate\Support\Facades\Http;
@@ -18,7 +19,7 @@ use RuntimeException;
 use SimpleXMLElement;
 use Throwable;
 
-#[ExtensionMeta(name: 'ISPmanager', description: 'Status, suspension and reactivation for existing hosting accounts', version: '0.2.0', author: 'Paymenter Community')]
+#[ExtensionMeta(name: 'ISPmanager', description: 'Hosting account provisioning, status, suspension and reactivation', version: '0.3.0', author: 'Paymenter Community')]
 class ISPmanager extends ReadOnlyServer
 {
     public const LIFECYCLE_JOB_TIMEOUT = 85;
@@ -26,6 +27,8 @@ class ISPmanager extends ReadOnlyServer
     private const LIFECYCLE_REQUEST_TIMEOUT = 12;
 
     private const PENDING_OPERATION = 'ispmanager_pending_operation';
+
+    private const PROVISIONING = 'ispmanager_provisioning';
 
     public function getConfig($values = []): array
     {
@@ -40,6 +43,198 @@ class ISPmanager extends ReadOnlyServer
         }
 
         return $fields;
+    }
+
+    public function getProductConfig($values = []): array
+    {
+        if (static::class !== self::class) {
+            return [];
+        }
+
+        return [
+            ['name' => 'ispmanager_preset', 'label' => 'ISPmanager template', 'type' => 'text', 'default' => $values['ispmanager_preset'] ?? null],
+            ['name' => 'ispmanager_min_disk_gib', 'label' => 'Included storage (GiB)', 'type' => 'number', 'min_value' => 1,
+                'database_type' => 'integer', 'default' => $values['ispmanager_min_disk_gib'] ?? null],
+            ['name' => 'ispmanager_max_disk_gib', 'label' => 'Maximum storage (GiB)', 'type' => 'number', 'min_value' => 1,
+                'database_type' => 'integer', 'default' => $values['ispmanager_max_disk_gib'] ?? null],
+            ['name' => 'ispmanager_shell_option', 'label' => 'Allow checkout SSH selection', 'type' => 'checkbox',
+                'default' => (bool) ($values['ispmanager_shell_option'] ?? false)],
+        ];
+    }
+
+    public function createServer(Service $service, $settings = [], $properties = []): array
+    {
+        MigrationHold::assertAllowed($service, 'create');
+        try {
+            return Cache::lock('ispmanager:provision:'.$service->id, 120)->block(6, function () use ($service) {
+                $current = $service->fresh(['product.server.settings', 'product.settings', 'configs.configOption', 'configs.configValue']);
+                if (!$current) {
+                    throw new RuntimeException('Provider service no longer exists');
+                }
+                MigrationHold::assertAllowed($current, 'create');
+                $server = $current->product?->server;
+                if (static::class !== self::class || $server?->extension !== 'ISPmanager' || !$server->enabled
+                    || $current->status !== Service::STATUS_ACTIVE) {
+                    $this->unavailable($current, 'create');
+                }
+                $client = new self($server->settings->pluck('value', 'key')->all());
+                $endpoint = XmlResponse::httpsEndpoint((string) $client->config('url'));
+                $owner = (string) $client->config('username');
+                if (!preg_match('/^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/D', $owner)) {
+                    throw new RuntimeException('An ISPmanager reseller is required for provisioning');
+                }
+                $form = $this->hostingForm($current);
+                $identity = [
+                    'endpoint' => $endpoint, 'server' => $server->id, 'user' => $current->user_id,
+                    'product' => $current->product_id, 'owner' => $owner, 'form' => $form,
+                ];
+                $pending = $this->provisioningState($current);
+                if ($pending !== null && $pending['identity'] !== $identity) {
+                    throw new RuntimeException('ISPmanager provisioning settings changed after the first attempt');
+                }
+                if ($pending === null) {
+                    if ($current->properties()->whereIn('key', ['provider_username', 'provider_owner'])->exists()
+                        || $this->hasImportedIdentity($current)) {
+                        throw new RuntimeException('An existing ISPmanager account cannot be provisioned again');
+                    }
+                    $pending = [
+                        'identity' => $identity, 'username' => 'pm'.bin2hex(random_bytes(7)),
+                        'marker' => 'Paymenter-'.bin2hex(random_bytes(16)),
+                        'password' => 'Aa1!'.bin2hex(random_bytes(24)), 'confirmed' => false,
+                    ];
+                    $client->verifyUserTemplate($form['preset']);
+                    foreach ($client->inventory() as $account) {
+                        if (strcasecmp($account['username'], $pending['username']) === 0) {
+                            throw new RuntimeException('The generated ISPmanager account name already exists');
+                        }
+                    }
+                    $current->properties()->create(['key' => self::PROVISIONING, 'value' => Crypt::encryptString(json_encode($pending, JSON_THROW_ON_ERROR))]);
+                    try {
+                        $client->request('user.edit', [
+                            'name' => $pending['username'], 'owner' => $owner, 'comment' => $pending['marker'],
+                            'passwd' => $pending['password'], 'confirm' => $pending['password'], 'sok' => 'ok',
+                        ] + $form, self::LIFECYCLE_REQUEST_TIMEOUT);
+                    } catch (RuntimeException) {
+                        // A missing acknowledgement does not establish whether the account was created.
+                    }
+                }
+                if (!$pending['confirmed']) {
+                    $client->confirmProvisioning($pending);
+                    DB::transaction(function () use ($current, $owner, $endpoint, $pending) {
+                        $locked = Service::whereKey($current->id)->with([
+                            'product.server.settings', 'product.settings', 'configs.configOption', 'configs.configValue',
+                        ])->lockForUpdate()->sole();
+                        MigrationHold::assertAllowed($locked, 'create');
+                        $server = $locked->product?->server;
+                        $settings = $server?->settings->pluck('value', 'key')->all() ?? [];
+                        if ($locked->status !== Service::STATUS_ACTIVE || $locked->product_id !== $current->product_id
+                            || $locked->user_id !== $current->user_id || $server?->id !== $pending['identity']['server']
+                            || $server->extension !== 'ISPmanager' || !$server->enabled
+                            || ($settings['username'] ?? null) !== $owner || XmlResponse::httpsEndpoint((string) ($settings['url'] ?? '')) !== $endpoint
+                            || $this->hostingForm($locked) !== $pending['identity']['form']
+                            || $locked->properties()->whereIn('key', ['provider_username', 'provider_owner'])->exists()
+                            || $this->provisioningState($locked) !== $pending) {
+                            throw new RuntimeException('ISPmanager provisioning ownership changed during the request');
+                        }
+                        foreach (['provider_username' => $pending['username'], 'provider_owner' => $owner,
+                            'ispmanager_panel_url' => $endpoint,
+                            'ispmanager_password_encrypted' => Crypt::encryptString($pending['password'])] as $key => $value) {
+                            $locked->properties()->create(['key' => $key, 'value' => $value]);
+                        }
+                        unset($pending['password']);
+                        $pending['confirmed'] = true;
+                        $locked->properties()->where('key', self::PROVISIONING)
+                            ->update(['value' => Crypt::encryptString(json_encode($pending, JSON_THROW_ON_ERROR))]);
+                    });
+                } elseif ($this->accountIdentity($current) !== [$pending['username'], $owner]) {
+                    throw new RuntimeException('The saved ISPmanager account binding changed');
+                }
+
+                return ['username' => $pending['username'], 'panel_url' => $endpoint, 'credentials_url' => route('services.credentials', $current)];
+            });
+        } catch (LockTimeoutException) {
+            throw new RuntimeException('Another operation is already provisioning this ISPmanager account');
+        }
+    }
+
+    private function hostingForm(Service $service): array
+    {
+        $settings = $service->product->settings->pluck('value', 'key')->all();
+        $preset = (string) ($settings['ispmanager_preset'] ?? '');
+        $min = filter_var($settings['ispmanager_min_disk_gib'] ?? null, FILTER_VALIDATE_INT);
+        $max = filter_var($settings['ispmanager_max_disk_gib'] ?? null, FILTER_VALIDATE_INT);
+        $choices = [];
+        $keys = ['ispmanager_disk_gib', 'ispmanager_allow_shell'];
+        $options = $service->product->configOptions()->whereIn('env_variable', $keys)->pluck('config_options.id')->all();
+        foreach ($service->configs as $config) {
+            $key = $config->configOption?->env_variable;
+            if (in_array($key, $keys, true)) {
+                if (isset($choices[$key]) || !in_array($config->config_option_id, $options, true)
+                    || $config->configValue?->parent_id !== $config->config_option_id) {
+                    throw new RuntimeException('The ISPmanager order contains an invalid option');
+                }
+                $choices[$key] = (string) $config->configValue->env_variable;
+            }
+        }
+        $quota = filter_var($choices['ispmanager_disk_gib'] ?? $min, FILTER_VALIDATE_INT);
+        $shell = $choices['ispmanager_allow_shell'] ?? '0';
+        if (!preg_match('/^[\pL\pN .@_-]{1,64}$/uD', $preset) || !$min || !$max || $min < 1 || $max > 100000
+            || $quota === false || $quota < $min || $quota > $max || !in_array($shell, ['0', '1'], true)
+            || ($shell === '1' && !filter_var($settings['ispmanager_shell_option'] ?? false, FILTER_VALIDATE_BOOLEAN))) {
+            throw new RuntimeException('The ISPmanager template or service limits are invalid');
+        }
+
+        return ['preset' => $preset, 'limit_quota' => (string) ($quota*1024), 'limit_shell' => $shell === '1' ? 'on' : 'off'];
+    }
+
+    private function provisioningState(Service $service): ?array
+    {
+        $rows = $service->properties()->where('key', self::PROVISIONING)->limit(2)->pluck('value');
+        if ($rows->isEmpty()) {
+            return null;
+        }
+        if ($rows->count() !== 1) {
+            throw new RuntimeException('Duplicate ISPmanager provisioning state');
+        }
+
+        return json_decode(Crypt::decryptString($rows->sole()), true, flags: JSON_THROW_ON_ERROR);
+    }
+
+    private function verifyUserTemplate(string $preset): void
+    {
+        $levels = [];
+        foreach ($this->request('preset', timeout: self::LIFECYCLE_REQUEST_TIMEOUT)->elem as $row) {
+            if ((string) $row->name === $preset) {
+                $levels[] = (string) $row->level;
+            }
+        }
+        if ($levels !== ['16']) {
+            throw new RuntimeException('The ISPmanager template must identify one ordinary user template');
+        }
+    }
+
+    private function confirmProvisioning(array $pending): void
+    {
+        try {
+            $account = $this->request('user.edit', ['elid' => $pending['username']], self::LIFECYCLE_REQUEST_TIMEOUT);
+            $form = $pending['identity']['form'];
+            $shell = strtolower((string) $account->limit_shell);
+            $confirmed = (string) $account->name === $pending['username'] && (string) $account->owner === $pending['identity']['owner']
+                && (string) $account->comment === $pending['marker'] && (string) $account->preset === $form['preset']
+                && (string) ($account->limit_quota ?? $account->quota) === $form['limit_quota']
+                && in_array($shell, $form['limit_shell'] === 'on' ? ['on', '1'] : ['', 'off', '0'], true);
+        } catch (RuntimeException) {
+            $confirmed = false;
+        }
+        if (!$confirmed) {
+            throw new RuntimeException('The new ISPmanager account could not be confirmed');
+        }
+    }
+
+    private function hasImportedIdentity(Service $service): bool
+    {
+        return DB::table('billmanager_mappings')->where('source_table', 'items')
+            ->where('target_table', 'services')->where('target_id', $service->id)->exists();
     }
 
     private function request(string $function, array $parameters = [], int $timeout = 30): SimpleXMLElement
@@ -84,7 +279,7 @@ class ISPmanager extends ReadOnlyServer
         return $this->inventory();
     }
 
-    private function inventory(bool $lifecycle = false): array
+    private function inventory(bool $lifecycle = false, bool $includeMarker = false): array
     {
         $resources = [];
         foreach ($this->request('user', timeout: $lifecycle ? self::LIFECYCLE_REQUEST_TIMEOUT : 30)->elem as $row) {
@@ -94,7 +289,8 @@ class ISPmanager extends ReadOnlyServer
             $status = $lifecycle || static::class === self::class
                 ? $this->accountStatus($row, $lifecycle)
                 : (isset($row->active) ? 'active' : 'suspended');
-            $resources[] = ['username' => (string) $row->name, 'owner' => (string) $row->owner, 'status' => $status, 'plan' => (string) $row->preset];
+            $identity = ['username' => (string) $row->name, 'owner' => (string) $row->owner, 'status' => $status, 'plan' => (string) $row->preset];
+            $resources[] = $includeMarker ? $identity + ['marker' => (string) $row->comment] : $identity;
         }
 
         return $resources;
@@ -123,10 +319,10 @@ class ISPmanager extends ReadOnlyServer
         return [$p['provider_username'], $p['provider_owner']];
     }
 
-    private function matchingAccount(string $username, string $owner, bool $lifecycle = false): array
+    private function matchingAccount(string $username, string $owner, bool $lifecycle = false, ?string $marker = null): array
     {
-        $matches = array_values(array_filter($this->inventory($lifecycle), fn ($row) => $row['username'] === $username));
-        if (count($matches) !== 1 || $matches[0]['owner'] !== $owner) {
+        $matches = array_values(array_filter($this->inventory($lifecycle, $marker !== null), fn ($row) => $row['username'] === $username));
+        if (count($matches) !== 1 || $matches[0]['owner'] !== $owner || ($marker !== null && $matches[0]['marker'] !== $marker)) {
             throw new RuntimeException('Provider account identity conflicts or is missing');
         }
 
@@ -186,7 +382,17 @@ class ISPmanager extends ReadOnlyServer
             throw new RuntimeException('Provider account identity must identify one account');
         }
         $binding = ['server_id' => (int) $server->id, 'extension' => 'ISPmanager', 'username' => $username, 'owner' => $owner];
-        $this->verifyImportedBinding($current, $binding);
+        if (($provisioned = $this->provisioningState($current)) !== null && !$this->hasImportedIdentity($current)) {
+            $identity = $provisioned['identity'];
+            if (!$provisioned['confirmed'] || $provisioned['username'] !== $username || $identity['owner'] !== $owner
+                || $identity['server'] !== $server->id || $identity['endpoint'] !== $endpoint
+                || $identity['user'] !== $current->user_id || $identity['product'] !== $current->product_id) {
+                throw new RuntimeException('The ISPmanager account does not match its provisioning record');
+            }
+            $binding['marker'] = $provisioned['marker'];
+        } else {
+            $this->verifyImportedBinding($current, $binding);
+        }
 
         $origin = $this->panelOrigin($endpoint);
         $duplicate = Service::query()->whereKeyNot($current->id)
@@ -239,11 +445,16 @@ class ISPmanager extends ReadOnlyServer
 
         $client = new self($binding['settings']);
         ['username' => $username, 'owner' => $owner, 'origin' => $origin] = $binding;
+        $marker = $binding['marker'] ?? null;
         $lock = Cache::lock('ispmanager:lifecycle:' . hash('sha256', $origin . "\n" . strtolower($username)), 120);
-        $fingerprint = hash('sha256', json_encode([$binding['server_id'], XmlResponse::httpsEndpoint($binding['settings']['url']), $username, $owner], JSON_THROW_ON_ERROR));
+        $identity = [$binding['server_id'], XmlResponse::httpsEndpoint($binding['settings']['url']), $username, $owner];
+        if ($marker !== null) {
+            $identity[] = $marker;
+        }
+        $fingerprint = hash('sha256', json_encode($identity, JSON_THROW_ON_ERROR));
         try {
             // Three requests take up to 36 seconds. A later job can wait for an in-flight change.
-            return $lock->block(40, function () use ($client, $username, $owner, $status, $queued, $service, $binding, $fingerprint): bool {
+            return $lock->block(40, function () use ($client, $username, $owner, $marker, $status, $queued, $service, $binding, $fingerprint): bool {
                 $verifyBinding = function () use ($service, $status, $queued, $binding): bool {
                     $current = $this->lifecycleBinding($service, $status, $queued);
                     if ($current !== null && $current !== $binding) {
@@ -255,7 +466,7 @@ class ISPmanager extends ReadOnlyServer
                 if (!$verifyBinding()) {
                     return false;
                 }
-                $before = $client->matchingAccount($username, $owner, lifecycle: true)['status'];
+                $before = $client->matchingAccount($username, $owner, lifecycle: true, marker: $marker)['status'];
                 if (!$verifyBinding()) {
                     return false;
                 }
@@ -265,7 +476,7 @@ class ISPmanager extends ReadOnlyServer
                 }
                 // Keep an unconfirmed attempt visible to later jobs, including after a worker exits.
                 $pending = $service->properties()->create(['key' => self::PENDING_OPERATION, 'value' => $fingerprint . ':' . $status]);
-                $client->changeAccountStatus($username, $owner, $status);
+                $client->changeAccountStatus($username, $owner, $status, $marker);
                 $pending->delete();
 
                 return $verifyBinding();
@@ -287,7 +498,7 @@ class ISPmanager extends ReadOnlyServer
         $pending->first()->delete();
     }
 
-    private function changeAccountStatus(string $username, string $owner, string $status): void
+    private function changeAccountStatus(string $username, string $owner, string $status, ?string $marker): void
     {
         try {
             $this->request($status === Service::STATUS_SUSPENDED ? 'user.suspend' : 'user.resume', ['elid' => $username], self::LIFECYCLE_REQUEST_TIMEOUT);
@@ -295,7 +506,7 @@ class ISPmanager extends ReadOnlyServer
             // The provider may have applied the request before the response failed.
         }
         try {
-            $confirmed = $this->matchingAccount($username, $owner, lifecycle: true)['status'] === $status;
+            $confirmed = $this->matchingAccount($username, $owner, lifecycle: true, marker: $marker)['status'] === $status;
         } catch (RuntimeException) {
             $confirmed = false;
         }
@@ -309,6 +520,12 @@ class ISPmanager extends ReadOnlyServer
         Gate::authorize('view', $service);
         $info = $this->getServerInfo($service);
 
-        return array_map(fn ($key) => ['type' => 'text', 'label' => ucfirst($key), 'text' => $info[$key]], array_keys($info));
+        $actions = array_map(fn ($key) => ['type' => 'text', 'label' => ucfirst($key), 'text' => $info[$key]], array_keys($info));
+        if (static::class === self::class && Gate::allows('update', $service)
+            && $service->properties()->where('key', 'ispmanager_password_encrypted')->exists()) {
+            $actions[] = ['type' => 'button', 'label' => 'Hosting credentials', 'url' => route('services.credentials', $service)];
+        }
+
+        return $actions;
     }
 }
