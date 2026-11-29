@@ -52,17 +52,17 @@ final class BalancePreview
         $disabledOwners = [];
         $verified = ['accounts' => [], 'users' => []];
         foreach ($accounts as $source) {
-            [$mapping, $archives] = $accountLineage[$source['id']];
-            $account = DB::table('billmanager_accounts')->where('id', $mapping->target_id)->sole();
+            [$mapping, $archives, $account, $nativeMembers] = $accountLineage[$source['id']];
+            $account ??= DB::table('billmanager_accounts')->where('id', $mapping->target_id)->sole();
             if ((string) $account->source_account_id !== (string) $source['id']) {
                 throw new RuntimeException('Account mapping conflicts with source identity');
             }
             $verified['accounts'][$source['id']] = $this->verifyCustomerArchive($mapping, $source, 'accounts', $context, $archives);
             $expected = [];
             foreach ($usersByAccount[(string) $source['id']] ?? [] as $user) {
-                [$userMapping, $userArchives] = $userLineage[$user['id']];
+                [$userMapping, $userArchives, $native] = $userLineage[$user['id']];
                 $id = $userMapping->target_id;
-                $native = User::findOrFail($id);
+                $native ??= User::findOrFail($id);
                 if (mb_strtolower(trim($native->email)) !== mb_strtolower(trim($user['email']))) {
                     throw new RuntimeException('Mapped customer identity requires reconciliation');
                 }
@@ -78,7 +78,7 @@ final class BalancePreview
                     $disabledOwners[$source['id']] = true;
                 }
             }
-            $actual = DB::table('billmanager_members')->where('account_id', $account->id)->pluck('user_id', 'source_user_id')->map(fn ($id) => (int) $id)->all();
+            $actual = $nativeMembers?->pluck('user_id', 'source_user_id')->map(fn ($id) => (int) $id)->all() ?? [];
             ksort($expected);
             ksort($actual);
             if (!$expected || $expected !== $actual || !in_array((int) $account->owner_user_id, $expected, true)) {
@@ -215,6 +215,14 @@ final class BalancePreview
                 'source_host' => $context->sourceHost, 'source_table' => $table, 'target_table' => $targetTable,
             ])->whereIn('source_id', $ids)->get();
             $bySource = $mappings->groupBy('source_id');
+            $targetIds = $mappings->pluck('target_id')->unique()->all();
+            $nativeRows = $targetTable === 'users'
+                ? User::query()->whereKey($targetIds)->get()->keyBy('id')
+                : DB::table($targetTable)->whereIn('id', $targetIds)->get()->keyBy('id');
+            $membersByAccount = $targetTable === 'billmanager_accounts'
+                ? DB::table('billmanager_members')->whereIn('account_id', $targetIds)
+                    ->get(['account_id', 'source_user_id', 'user_id'])->groupBy('account_id')
+                : new Collection;
             $historicalImports = $mappings->groupBy('import_id')->except([$context->importId]);
             $archives = BillmanagerRecord::query()
                 ->join('billmanager_imports', 'billmanager_imports.id', '=', 'billmanager_records.import_id')
@@ -232,7 +240,9 @@ final class BalancePreview
                 if ($matches?->count() !== 1) {
                     throw new RuntimeException('Customer mapping requires reconciliation');
                 }
-                $result[$id] = [$matches->first(), $archives->get($id)];
+                $mapping = $matches->first();
+                $result[$id] = [$mapping, $archives->get($id), $nativeRows->get($mapping->target_id),
+                    $membersByAccount->get($mapping->target_id)];
             }
         }
 

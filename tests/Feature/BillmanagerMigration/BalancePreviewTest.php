@@ -124,11 +124,10 @@ class BalancePreviewTest extends TestCase
         DB::enableQueryLog();
         try {
             $plan = (new BalancePreview)->prepare($snapshot, $context, '2024-01-01 00:00:00', 'preserve');
-            $archiveQueries = array_filter(DB::getQueryLog(), static function ($entry) {
-                $query = str_replace(['`', '"'], '', $entry['query']);
-
-                return str_contains($query, 'from billmanager_records inner join billmanager_imports');
-            });
+            $queries = array_map(static fn ($entry) => str_replace(['`', '"'], '', $entry['query']), DB::getQueryLog());
+            $archiveQueries = array_filter($queries, static fn ($query) => str_contains($query, 'from billmanager_records inner join billmanager_imports'));
+            $nativeQueries = array_filter($queries, static fn ($query) => !str_starts_with($query, 'select owner_user_id from billmanager_accounts ')
+                && preg_match('/^select .* from (billmanager_accounts|billmanager_members|users) where /', $query));
         } finally {
             DB::disableQueryLog();
             DB::flushQueryLog();
@@ -137,6 +136,7 @@ class BalancePreviewTest extends TestCase
         $this->assertSame(16, $plan['counts']['entries']);
         $this->assertSame(array_column($accounts, 'id'), array_column($plan['entries'], 'source_account_id'));
         $this->assertLessThanOrEqual(2, count($archiveQueries));
+        $this->assertLessThanOrEqual(3, count($nativeQueries), 'Native customer reads should be batched.');
     }
 
     public function test_refreshed_preview_rejects_tampered_current_customer_archive(): void

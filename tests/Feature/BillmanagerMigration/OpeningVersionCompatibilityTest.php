@@ -124,7 +124,12 @@ class OpeningVersionCompatibilityTest extends TestCase
         $connection = DB::connection();
         $archiveReads = static fn () => count(array_filter($connection->getQueryLog(), static fn ($query) =>
             str_contains(str_replace(['`', '"'], '', $query['query']), 'select source_id, source_account_id, payload from billmanager_records')));
-        $readsSourceMembership = static fn (string $sql) => str_starts_with(str_replace(['`', '"'], '', $sql), 'select user_id, source_user_id from billmanager_members where account_id = ');
+        $readsSourceMembership = static function (string $sql): bool {
+            $sql = str_replace(['`', '"'], '', $sql);
+
+            return str_starts_with($sql, 'select user_id, source_user_id from billmanager_members where account_id = ')
+                || str_starts_with($sql, 'select account_id, source_user_id, user_id from billmanager_members where account_id in (');
+        };
         $replaysOutsideTransaction = 0;
         $connection->getEventDispatcher()->listen(QueryExecuted::class, static function (QueryExecuted $event) use ($connection, $readsSourceMembership, &$replaysOutsideTransaction) {
             if ($event->connection === $connection && $connection->transactionLevel() === 0 && $readsSourceMembership($event->sql)) {
