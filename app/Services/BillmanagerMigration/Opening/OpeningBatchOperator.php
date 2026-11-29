@@ -158,6 +158,9 @@ final class OpeningBatchOperator
             DB::transaction(function () use ($store, $report) {
                 $this->batch = AccountOpeningBatch::whereKey($this->batch->id)->lockForUpdate()->firstOrFail();
                 $this->authority->assertAcceptedRelease();
+                if ($this->bundle->backupFile()->usesSealedDescriptor()) {
+                    $this->bundle->reference('target_sql', fresh: true);
+                }
                 $store->seal($this->batch, $report['verification_sha256']);
             });
             $report = (new OpeningReceiptVerifier)->verify($bundle, $this->batch->refresh(), $state);

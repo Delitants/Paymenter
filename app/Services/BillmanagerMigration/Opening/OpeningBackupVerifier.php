@@ -27,7 +27,7 @@ final class OpeningBackupVerifier
         $acceptance = SignedAttestation::verify($bundle->reference('backup_acceptance'), $bundle->reference('backup_signature'), 'opening-backup-acceptance', $trust, new DateTimeImmutable('now', new \DateTimeZone('UTC')));
         $reference = $bundle->referenceRecord('target_sql');
         $ignoreAllocator = $batchAttempts !== [];
-        $baseline = PrivateProofFile::inspect($reference['path'], 0, static fn ($file) => self::dumpFingerprints($file, $ignoreAllocator));
+        $baseline = $bundle->backupFile()->inspect(static fn ($file) => self::dumpFingerprints($file, $ignoreAllocator));
         if (!hash_equals($reference['sha256'], $baseline['sha256']) || $baseline['sha256'] !== $bundle->data()['baseline_sql_sha256'] ||
             $acceptance['baseline_sql_sha256'] !== $baseline['sha256'] || $acceptance['restored_sql_sha256'] !== $baseline['sha256'] ||
             $acceptance['target_identity'] !== $bundle->target() || $acceptance['release_sha256'] !== $bundle->data()['release_sha256'] || $acceptance['configuration_sha256'] !== ReleaseVerifier::configurationHash() ||

@@ -16,6 +16,8 @@ final class OpeningBundle
     /** @var array{identity:array{string,string,string},snapshot:Snapshot}|null */
     private static ?array $parsedSnapshot = null;
 
+    private ?OpeningBackupFile $backupFile = null;
+
     private function __construct(private readonly array $data, private readonly string $hash, private readonly string $path, private readonly int $device, private readonly int $inode) {}
 
     public static function load(string $bundlePath): self
@@ -159,7 +161,7 @@ final class OpeningBundle
         }
     }
 
-    public function reference(string $name): string
+    public function reference(string $name, bool $fresh = false): string
     {
         $ref = $this->referenceRecord($name);
         $kind = $this->controlKind($name);
@@ -168,12 +170,19 @@ final class OpeningBundle
 
             return $ref['path'];
         }
-        $file = PrivateProofFile::fingerprint($ref['path'], 0);
+        $file = $name === 'target_sql' ? $this->backupFile()->fingerprint(fresh: $fresh) : PrivateProofFile::fingerprint($ref['path'], 0);
         if (!hash_equals($ref['sha256'], $file['sha256'])) {
             throw new RuntimeException('Opening evidence bytes changed.');
         }
 
         return $ref['path'];
+    }
+
+    public function backupFile(): OpeningBackupFile
+    {
+        $reference = $this->referenceRecord('target_sql');
+
+        return $this->backupFile ??= new OpeningBackupFile($reference['path']);
     }
 
     /** @return array{path:string,sha256:string} Reference syntax only, not target verification. */
