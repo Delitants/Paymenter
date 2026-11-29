@@ -18,6 +18,12 @@ final class BalancePreview
 
     public function prepare(Snapshot $snapshot, ImportContext $context, string $activationCutoff, ?string $creditLimitPolicy = null): array
     {
+        return $this->prepareWithCustomerLineage($snapshot, $context, $activationCutoff, $creditLimitPolicy)['plan'];
+    }
+
+    /** Include the original raw archive rows used to verify the preview. */
+    public function prepareWithCustomerLineage(Snapshot $snapshot, ImportContext $context, string $activationCutoff, ?string $creditLimitPolicy = null): array
+    {
         if ($creditLimitPolicy !== null && $creditLimitPolicy !== 'preserve') {
             throw new RuntimeException('Unsupported credit limit policy');
         }
@@ -44,13 +50,14 @@ final class BalancePreview
         $members = [];
         $eligible = [];
         $disabledOwners = [];
+        $verified = ['accounts' => [], 'users' => []];
         foreach ($accounts as $source) {
             [$mapping, $archives] = $accountLineage[$source['id']];
             $account = DB::table('billmanager_accounts')->where('id', $mapping->target_id)->sole();
             if ((string) $account->source_account_id !== (string) $source['id']) {
                 throw new RuntimeException('Account mapping conflicts with source identity');
             }
-            $this->verifyCustomerArchive($mapping, $source, 'accounts', $context, $archives);
+            $verified['accounts'][$source['id']] = $this->verifyCustomerArchive($mapping, $source, 'accounts', $context, $archives);
             $expected = [];
             foreach ($usersByAccount[(string) $source['id']] ?? [] as $user) {
                 [$userMapping, $userArchives] = $userLineage[$user['id']];
@@ -59,7 +66,7 @@ final class BalancePreview
                 if (mb_strtolower(trim($native->email)) !== mb_strtolower(trim($user['email']))) {
                     throw new RuntimeException('Mapped customer identity requires reconciliation');
                 }
-                $this->verifyCustomerArchive($userMapping, $user, 'users', $context, $userArchives);
+                $verified['users'][$user['id']] = $this->verifyCustomerArchive($userMapping, $user, 'users', $context, $userArchives);
                 if (!MigrationHold::isHeld($native)) {
                     throw new RuntimeException('Balance preview requires held source members');
                 }
@@ -197,7 +204,7 @@ final class BalancePreview
             $plan['credit_limit_policy'] = $creditLimitPolicy;
         }
 
-        return $plan;
+        return ['plan' => $plan, 'customer_lineage' => $verified];
     }
 
     private function customerLineage(array $source, string $table, string $targetTable, ImportContext $context): array
@@ -232,7 +239,7 @@ final class BalancePreview
         return $result;
     }
 
-    private function verifyCustomerArchive(object $mapping, array $source, string $table, ImportContext $context, ?Collection $archives): void
+    private function verifyCustomerArchive(object $mapping, array $source, string $table, ImportContext $context, ?Collection $archives): array
     {
         $historical = $archives?->get($mapping->import_id);
         if ($historical?->count() !== 1) {
@@ -255,5 +262,7 @@ final class BalancePreview
             || ($current !== $record && !hash_equals($current->payload_sha256, hash('sha256', json_encode($currentPayload, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE))))) {
             throw new RuntimeException('Current customer archive requires reconciliation');
         }
+
+        return ['mapping' => (array) $mapping, 'record' => $record->getRawOriginal()];
     }
 }

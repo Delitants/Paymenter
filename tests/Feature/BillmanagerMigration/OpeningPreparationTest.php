@@ -3,6 +3,7 @@
 namespace Tests\Feature\BillmanagerMigration;
 
 use App\Models\User;
+use App\Services\BillmanagerMigration\Opening\CanonicalPolicy;
 use App\Services\BillmanagerMigration\Opening\OpeningBackupVerifier;
 use App\Services\BillmanagerMigration\Opening\OpeningBundle;
 use App\Services\BillmanagerMigration\Opening\OpeningPreparation;
@@ -83,6 +84,43 @@ class OpeningPreparationTest extends TestCase
         self::assertSame('12.3500', $report['accounts'][0]['effective_opening']);
         self::assertFalse($report['application_authorized']);
         self::assertSame($before, (new OpeningTargetState)->capture());
+    }
+
+    public function test_preparation_reuses_verified_original_customer_archive_rows(): void
+    {
+        $cutoff = '2022-01-01 00:00:00';
+        $tables = MigrationFixture::olderService();
+        $original = MigrationFixture::input($tables, activityCutoff: $cutoff);
+        $refreshed = MigrationFixture::input($tables, '2026-01-02T00:00:00Z', activityCutoff: $cutoff);
+        $archive = [];
+        foreach (['accounts' => '10', 'users' => '11'] as $table => $id) {
+            $mapping = DB::table('billmanager_mappings')->where([
+                'source_host' => $original['context']->sourceHost, 'source_table' => $table, 'source_id' => $id,
+            ])->sole();
+            self::assertSame($original['context']->importId, $mapping->import_id);
+            self::assertNotSame($refreshed['context']->importId, $mapping->import_id);
+            $record = DB::table('billmanager_records')->where([
+                'import_id' => $mapping->import_id, 'source_table' => $table, 'source_id' => $id,
+            ])->sole();
+            $archive[] = ['mapping' => (array) $mapping, 'record' => (array) $record];
+        }
+
+        DB::enableQueryLog();
+        try {
+            $report = (new OpeningPreparation)->prepare(OpeningBundle::load($refreshed['path']));
+            $repeatedArchiveReads = array_filter(DB::getQueryLog(), static function (array $entry): bool {
+                $sql = str_replace(['`', '"'], '', $entry['query']);
+
+                return str_starts_with($sql, 'select * from billmanager_records where')
+                    && (in_array('accounts', $entry['bindings'], true) || in_array('users', $entry['bindings'], true));
+            });
+        } finally {
+            DB::disableQueryLog();
+            DB::flushQueryLog();
+        }
+
+        self::assertSame(hash('sha256', CanonicalPolicy::bytes($archive)), $report['accounts'][0]['archive_fingerprint']);
+        self::assertSame([], array_values($repeatedArchiveReads), 'Preparation reread the customer archives already verified in the preview.');
     }
 
     public function test_activity_eligibility_keeps_a_disabled_source_owner_held(): void

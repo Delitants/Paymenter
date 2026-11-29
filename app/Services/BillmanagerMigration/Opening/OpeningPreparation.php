@@ -62,7 +62,8 @@ final class OpeningPreparation
         $policy = $bundle->policy();
         [$snapshot, $context] = $bundle->snapshotAndContext();
         $activity = $snapshot->hasActivityScope();
-        $preview = $this->balancePreview->prepare($snapshot, $context, $data['activation_cutoff'], 'preserve');
+        ['plan' => $preview, 'customer_lineage' => $customerLineage] = $this->balancePreview
+            ->prepareWithCustomerLineage($snapshot, $context, $data['activation_cutoff'], 'preserve');
         $populationBytes = PrivateProofFile::read($bundle->reference('population_review'), 0)['bytes'];
         $population = StrictProofJson::decode($populationBytes);
         $idLists = ['selected_account_ids', 'eligible_account_ids', 'eligible_source_user_ids'];
@@ -150,11 +151,10 @@ final class OpeningPreparation
             $archive = [];
             $memberMappings = [];
             foreach ([['accounts', $row['source_account_id']], ...array_map(fn ($user) => ['users', (string) $user['id']], $users)] as [$table, $id]) {
-                $mapping = DB::table('billmanager_mappings')->where(['source_host' => $data['source_identity'], 'source_table' => $table, 'source_id' => $id])->sole();
-                $record = (array) DB::table('billmanager_records')->where(['import_id' => $mapping->import_id, 'source_table' => $table, 'source_id' => $id])->sole();
-                $archive[] = ['mapping' => (array) $mapping, 'record' => $record];
+                $verified = $customerLineage[$table][$id] ?? throw new RuntimeException('Verified customer archive is missing.');
+                $archive[] = $verified;
                 if ($table === 'users') {
-                    $memberMappings[] = ['source_id' => $id, 'native_id' => $mapping->target_id];
+                    $memberMappings[] = ['source_id' => $id, 'native_id' => $verified['mapping']['target_id']];
                 }
             }
             $accounts[] = [...end($expectedScope), 'source_system' => 'billmanager:' . $data['source_identity'], 'member_mappings' => $memberMappings, 'effective_opening' => $effective->exact(),
