@@ -21,6 +21,8 @@ final class OpeningBatchOperator
 
     private ?OpeningEvidence $account = null;
 
+    private ?array $verifiedAccountRows = null;
+
     private ?string $attempt = null;
 
     private ?Connection $connection = null;
@@ -88,7 +90,8 @@ final class OpeningBatchOperator
             }
             $verified = (new OpeningReceiptVerifier)->verify($bundle, $this->batch, $state);
             $replayed = $verified['committed'];
-            foreach (OpeningReceiptVerifier::committedRows($bundle, $this->batch, $state) as $row) {
+            $rows = OpeningReceiptVerifier::committedRows($bundle, $this->batch, $state);
+            foreach ($rows as $row) {
                 if (isset($row['fence'])) {
                     if ($usesCaptureLineage) {
                         $this->authority->assertRecordedFenceNotBefore($row['fence'], $row['fence_history']);
@@ -98,7 +101,16 @@ final class OpeningBatchOperator
                 }
             }
             foreach ($bundle->accounts() as $account) {
-                $rows = $store->committed($this->batch);
+                if ($usesCaptureLineage) {
+                    // The verified rows describe the expected state. Read the
+                    // current journal and database before authorizing any write.
+                    OpeningReceiptVerifier::assertBatch($bundle, $this->batch);
+                    if ($journal->attempts($bundle) !== $rows[0]['attempts'] || $journal->batchAttempts($bundle) !== $rows[0]['batch_attempts']) {
+                        throw new RuntimeException('Opening journal changed after receipt verification.');
+                    }
+                } else {
+                    $rows = $store->committed($this->batch);
+                }
                 $state->assertExpected($baseline, $rows);
                 $this->account = OpeningReceiptVerifier::evidence($bundle, $this->batch, $account);
                 $existing = array_filter(array_slice($rows, 1), fn ($row) => $row['receipt_row']['source_account'] === $account['source_account'] && $row['receipt_row']['currency'] === $account['currency']);
@@ -133,9 +145,13 @@ final class OpeningBatchOperator
                             $this->authority->assertFenceCurrent();
                         }
                     });
+                    if ($usesCaptureLineage) {
+                        $rows = $this->verifiedAccountRows ?? throw new RuntimeException('A committed account requires its verified receipt rows.');
+                    }
                 } finally {
                     $this->account = null;
                     $this->attempt = null;
+                    $this->verifiedAccountRows = null;
                 }
             }
             $report = (new OpeningReceiptVerifier)->verify($bundle, $this->batch, $state);
@@ -266,6 +282,7 @@ final class OpeningBatchOperator
             $scope->targetState->assertExpected($scope->baseline, $rows);
             $row = array_values($matches)[0];
             $authority->assertRecordedFenceNotBefore($row['fence'], $row['fence_history']);
+            $scope->verifiedAccountRows = $rows;
         }
         $scope->targetState?->assertArchiveLocks();
     }

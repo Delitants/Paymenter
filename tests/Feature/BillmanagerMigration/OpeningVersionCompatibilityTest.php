@@ -5,6 +5,7 @@ namespace Tests\Feature\BillmanagerMigration;
 use App\Models\AccountOpeningBatch;
 use App\Services\Accounts\OpeningEvidence;
 use App\Services\BillmanagerMigration\Opening\InactiveOpeningAuthority;
+use App\Services\BillmanagerMigration\Opening\OpeningAttemptJournal;
 use App\Services\BillmanagerMigration\Opening\OpeningBatchOperator;
 use App\Services\BillmanagerMigration\Opening\OpeningBundle;
 use App\Services\BillmanagerMigration\Opening\OpeningPreparation;
@@ -123,8 +124,15 @@ class OpeningVersionCompatibilityTest extends TestCase
         $connection = DB::connection();
         $archiveReads = static fn () => count(array_filter($connection->getQueryLog(), static fn ($query) =>
             str_contains(str_replace(['`', '"'], '', $query['query']), 'select source_id, source_account_id, payload from billmanager_records')));
+        $readsSourceMembership = static fn (string $sql) => str_starts_with(str_replace(['`', '"'], '', $sql), 'select user_id, source_user_id from billmanager_members where account_id = ');
+        $replaysOutsideTransaction = 0;
+        $connection->getEventDispatcher()->listen(QueryExecuted::class, static function (QueryExecuted $event) use ($connection, $readsSourceMembership, &$replaysOutsideTransaction) {
+            if ($event->connection === $connection && $connection->transactionLevel() === 0 && $readsSourceMembership($event->sql)) {
+                $replaysOutsideTransaction++;
+            }
+        });
         $sourceReplaysAfterReceipt = null;
-        $connection->getEventDispatcher()->listen(TransactionCommitted::class, static function (TransactionCommitted $event) use ($connection, &$sourceReplaysAfterReceipt) {
+        $connection->getEventDispatcher()->listen(TransactionCommitted::class, static function (TransactionCommitted $event) use ($connection, $readsSourceMembership, &$sourceReplaysAfterReceipt) {
             if ($event->connection !== $connection || $connection->transactionLevel() !== 0 || $sourceReplaysAfterReceipt !== null) {
                 return;
             }
@@ -132,7 +140,7 @@ class OpeningVersionCompatibilityTest extends TestCase
                 $sql = str_replace(['`', '"'], '', $query['query']);
                 if (str_starts_with($sql, 'insert into account_opening_receipts ')) {
                     $sourceReplaysAfterReceipt = 0;
-                } elseif ($sourceReplaysAfterReceipt !== null && str_starts_with($sql, 'select user_id, source_user_id from billmanager_members where account_id = ')) {
+                } elseif ($sourceReplaysAfterReceipt !== null && $readsSourceMembership($sql)) {
                     $sourceReplaysAfterReceipt++;
                 }
             }
@@ -141,6 +149,7 @@ class OpeningVersionCompatibilityTest extends TestCase
         try {
             (new OpeningBatchOperator)->apply($p['bundle'], $p['approval_path'], $p['signature_path']);
             self::assertSame(1, $sourceReplaysAfterReceipt, 'Only the final approval rebuilds source facts after the receipt insert.');
+            self::assertSame(5, $replaysOutsideTransaction, 'Use the verified receipts for the pre-opening inventory comparison.');
             self::assertSame(4, $archiveReads(), 'The two source archive tables are read before and once under the batch lock.');
             $connection->flushQueryLog();
             self::assertSame('sealed', (new OpeningReceiptVerifier)->verify($p['bundle'], AccountOpeningBatch::sole())['status']);
@@ -177,6 +186,37 @@ class OpeningVersionCompatibilityTest extends TestCase
             }
         }
         self::assertSame($bundle->snapshot(), OpeningBundle::load($fixture['path'])->snapshot());
+    }
+
+    public function test_activity_checks_current_inventory_before_the_next_account(): void
+    {
+        $tables = MigrationFixture::olderService();
+        $tables['accounts'] = [['id' => '10'], ['id' => '20']];
+        $tables['users'][] = [...$tables['users'][0], 'id' => '21', 'account' => '20', 'email' => 'second-opening@example.invalid', 'last_login' => '2025-01-01 00:00:00'];
+        $tables['subaccounts'] = [
+            ['id' => '31', 'account' => '10', 'currency' => '1', 'balance' => '12.3400', 'creditlimit' => '0.0000', 'allowpostpaid' => 'off', 'active' => 'on'],
+            ['id' => '41', 'account' => '20', 'currency' => '1', 'balance' => '2.0000', 'creditlimit' => '0.0000', 'allowpostpaid' => 'off', 'active' => 'on'],
+        ];
+        $p = CaptureProofFixture::ready(['activity_cutoff' => '2022-01-01 00:00:00', 'tables' => $tables, 'inventory_version' => 2]);
+        self::assertCount(2, $p['bundle']->accounts());
+        $changed = false;
+        $connection = DB::connection();
+        $connection->getEventDispatcher()->listen(TransactionCommitted::class, static function (TransactionCommitted $event) use ($connection, &$changed) {
+            if (!$changed && $event->connection === $connection && $connection->transactionLevel() === 0 && $connection->table('account_opening_receipts')->count() === 1) {
+                $changed = true;
+                $connection->table('billmanager_holds')->update(['reason' => 'changed-between-accounts']);
+            }
+        });
+        try {
+            (new OpeningBatchOperator)->apply($p['bundle'], $p['approval_path'], $p['signature_path']);
+            self::fail('A second account opened after the target state changed.');
+        } catch (RuntimeException $error) {
+            self::assertSame('Unreceipted target state changed.', $error->getMessage());
+        }
+        self::assertTrue($changed);
+        self::assertSame('10', DB::table('account_opening_receipts')->sole()->source_account);
+        self::assertSame(1, DB::table('account_wallets')->count());
+        self::assertCount(1, (new OpeningAttemptJournal($p['evidence']->grantHash))->attempts($p['bundle']));
     }
 
     public static function changedSourceProofs(): array
