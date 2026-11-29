@@ -61,6 +61,27 @@ class OpeningFenceHistoryTest extends TestCase
         OpeningFenceHistoryVerifier::assertCoverage($history, '2026-01-01T00:00:01Z', '2026-01-01T00:00:20Z', '2000000000', '21000000000');
     }
 
+    public function test_compact_and_pretty_index_verify_same_originals_and_ambiguous_json_is_denied(): void
+    {
+        $p = CaptureProofFixture::history();
+        $compact = file_get_contents($p['history_ref']['path']);
+        $verifyBytes = function (string $name, string $bytes) use ($p): array {
+            $path = $p['records']['directory'] . '/index-' . $name . '.json';
+            ProofFactory::write($path, $bytes);
+
+            return $this->verify($p, ['path' => $path, 'sha256' => hash('sha256', $bytes)]);
+        };
+        $pretty = json_encode(json_decode($compact, true, flags: JSON_THROW_ON_ERROR),
+            JSON_THROW_ON_ERROR | JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES);
+        self::assertSame($this->verify($p)['entries'], $verifyBytes('pretty', $pretty)['entries']);
+        $duplicate = str_replace('"schema_version":1', '"schema_version":1,"\u0073chema_version":1', $compact);
+        $fractional = str_replace('"schema_version":1', '"schema_version":1.0', $compact);
+        self::assertNotSame($compact, $duplicate);
+        self::assertNotSame($compact, $fractional);
+        $this->denied(fn () => $verifyBytes('duplicate', $duplicate));
+        $this->denied(fn () => $verifyBytes('fractional', $fractional));
+    }
+
     public function test_missing_duplicate_skipped_reordered_or_replaced_ancestor_denies(): void
     {
         $p = CaptureProofFixture::history();

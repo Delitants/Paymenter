@@ -19,10 +19,10 @@ final class OpeningFenceHistoryVerifier
         return (new self)->verifyHistory($historyRef, $graph, $trustPath);
     }
 
-    /** Reuse validation of an identical signed prefix only after reopening every referenced file. */
+    /** Reuse validation of an identical signed prefix while checking its recorded references. */
     public function verifyHistory(array $historyRef, ControlProofGraph $graph, string $trustPath): array
     {
-        $index = StrictProofJson::decode($graph->read($historyRef, 'history')['bytes']);
+        $index = self::decodeIndex($graph->read($historyRef, 'history')['bytes']);
         ProofSchema::leaseHistory($index);
         $trustFile = PrivateProofFile::read($trustPath, 0);
         $trust = StrictProofJson::decode($trustFile['bytes']);
@@ -110,6 +110,19 @@ final class OpeningFenceHistoryVerifier
         }
 
         return ['reference' => $historyRef, 'entries' => $entries];
+    }
+
+    private static function decodeIndex(string $bytes): array
+    {
+        $index = json_decode($bytes);
+        // A round trip of an object cannot reproduce duplicate keys. The lease
+        // schema still checks each field and noncanonical JSON uses the strict parser.
+        if ($index instanceof \stdClass && is_array($index->leases ?? null) &&
+            json_encode($index, JSON_UNESCAPED_SLASHES) === trim($bytes, " \t\n\r")) {
+            return json_decode($bytes, true, 512, JSON_THROW_ON_ERROR);
+        }
+
+        return StrictProofJson::decode($bytes);
     }
 
     public static function assertRecordedHead(array $history, string $payloadBytes, array $signature): void
