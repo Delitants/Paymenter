@@ -108,6 +108,37 @@ class BalancePreviewTest extends TestCase
         (new BalancePreview)->prepare($snapshot, $context, '2024-01-01 00:00:00', 'preserve');
     }
 
+    public function test_balance_preview_reads_customer_archives_in_batches(): void
+    {
+        $accounts = $users = $balances = [];
+        for ($index = 1; $index <= 16; $index++) {
+            $account = (string) (100 + $index);
+            $accounts[] = ['id' => $account];
+            $users[] = ['id' => (string) (200 + $index), 'account' => $account, 'enabled' => 'on', 'level' => '16',
+                'email' => "batch-{$index}@example.test", 'realname' => 'Synthetic Balance', 'last_login' => '2025-01-01 00:00:00'];
+            $balances[] = ['id' => (string) (300 + $index), 'account' => $account, 'currency' => '1',
+                'balance' => '12.3450', 'creditlimit' => '0.0000', 'allowpostpaid' => 'off', 'active' => 'on'];
+        }
+        [$path, $context] = $this->fixture(['accounts' => $accounts, 'users' => $users, 'subaccounts' => $balances]);
+        $snapshot = Snapshot::load($path, $context->sourceHost, '2024-01-01 00:00:00');
+        DB::enableQueryLog();
+        try {
+            $plan = (new BalancePreview)->prepare($snapshot, $context, '2024-01-01 00:00:00', 'preserve');
+            $archiveQueries = array_filter(DB::getQueryLog(), static function ($entry) {
+                $query = str_replace(['`', '"'], '', $entry['query']);
+
+                return str_contains($query, 'from billmanager_records inner join billmanager_imports');
+            });
+        } finally {
+            DB::disableQueryLog();
+            DB::flushQueryLog();
+        }
+
+        $this->assertSame(16, $plan['counts']['entries']);
+        $this->assertSame(array_column($accounts, 'id'), array_column($plan['entries'], 'source_account_id'));
+        $this->assertLessThanOrEqual(2, count($archiveQueries));
+    }
+
     public function test_refreshed_preview_rejects_tampered_current_customer_archive(): void
     {
         [$snapshot, $context] = $this->refreshedFixture();

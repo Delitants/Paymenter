@@ -6,11 +6,14 @@ use App\Models\BillmanagerRecord;
 use App\Models\User;
 use Brick\Math\BigDecimal;
 use Brick\Math\RoundingMode;
+use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
 use RuntimeException;
 
 final class BalancePreview
 {
+    private const CUSTOMER_READ_BATCH_SIZE = 128;
+
     public function __construct(private readonly FinancialReconciler $financial = new FinancialReconciler) {}
 
     public function prepare(Snapshot $snapshot, ImportContext $context, string $activationCutoff, ?string $creditLimitPolicy = null): array
@@ -29,36 +32,34 @@ final class BalancePreview
             throw new RuntimeException('Balance preview snapshot lineage requires reconciliation');
         }
         $this->financial->compare($snapshot, $context);
+        $accounts = $snapshot->rows('accounts');
+        $users = $snapshot->rows('users');
+        $accountLineage = $this->customerLineage($accounts, 'accounts', 'billmanager_accounts', $context);
+        $userLineage = $this->customerLineage($users, 'users', 'users', $context);
         $usersByAccount = [];
-        foreach ($snapshot->rows('users') as $user) {
+        foreach ($users as $user) {
             $usersByAccount[(string) $user['account']][] = $user;
         }
         $owners = [];
         $members = [];
         $eligible = [];
         $disabledOwners = [];
-        foreach ($snapshot->rows('accounts') as $source) {
-            $mapping = DB::table('billmanager_mappings')->where([
-                'source_host' => $context->sourceHost, 'source_table' => 'accounts', 'source_id' => (string) $source['id'],
-                'target_table' => 'billmanager_accounts',
-            ])->sole();
+        foreach ($accounts as $source) {
+            [$mapping, $archives] = $accountLineage[$source['id']];
             $account = DB::table('billmanager_accounts')->where('id', $mapping->target_id)->sole();
             if ((string) $account->source_account_id !== (string) $source['id']) {
                 throw new RuntimeException('Account mapping conflicts with source identity');
             }
-            $this->verifyCustomerArchive($mapping, $source, 'accounts', $context);
+            $this->verifyCustomerArchive($mapping, $source, 'accounts', $context, $archives);
             $expected = [];
             foreach ($usersByAccount[(string) $source['id']] ?? [] as $user) {
-                $userMapping = DB::table('billmanager_mappings')->where([
-                    'source_host' => $context->sourceHost, 'source_table' => 'users', 'source_id' => (string) $user['id'],
-                    'target_table' => 'users',
-                ])->sole();
+                [$userMapping, $userArchives] = $userLineage[$user['id']];
                 $id = $userMapping->target_id;
                 $native = User::findOrFail($id);
                 if (mb_strtolower(trim($native->email)) !== mb_strtolower(trim($user['email']))) {
                     throw new RuntimeException('Mapped customer identity requires reconciliation');
                 }
-                $this->verifyCustomerArchive($userMapping, $user, 'users', $context);
+                $this->verifyCustomerArchive($userMapping, $user, 'users', $context, $userArchives);
                 if (!MigrationHold::isHeld($native)) {
                     throw new RuntimeException('Balance preview requires held source members');
                 }
@@ -199,21 +200,41 @@ final class BalancePreview
         return $plan;
     }
 
-    private function verifyCustomerArchive(object $mapping, array $source, string $table, ImportContext $context): void
+    private function customerLineage(array $source, string $table, string $targetTable, ImportContext $context): array
     {
-        $archives = BillmanagerRecord::query()
-            ->join('billmanager_imports', 'billmanager_imports.id', '=', 'billmanager_records.import_id')
-            ->where(['billmanager_records.source_table' => $table, 'billmanager_records.source_id' => (string) $source['id']])
-            ->where(function ($query) use ($mapping, $context) {
-                $query->where(['billmanager_records.import_id' => $mapping->import_id, 'billmanager_imports.source_host' => $mapping->source_host]);
-                if ((int) $mapping->import_id !== $context->importId) {
-                    $query->orWhere(fn ($current) => $current->where([
-                        'billmanager_records.import_id' => $context->importId, 'billmanager_imports.source_host' => $context->sourceHost,
-                    ]));
+        $result = [];
+        foreach (array_chunk(array_map('strval', array_column($source, 'id')), self::CUSTOMER_READ_BATCH_SIZE) as $ids) {
+            $mappings = DB::table('billmanager_mappings')->where([
+                'source_host' => $context->sourceHost, 'source_table' => $table, 'target_table' => $targetTable,
+            ])->whereIn('source_id', $ids)->get();
+            $bySource = $mappings->groupBy('source_id');
+            $historicalImports = $mappings->groupBy('import_id')->except([$context->importId]);
+            $archives = BillmanagerRecord::query()
+                ->join('billmanager_imports', 'billmanager_imports.id', '=', 'billmanager_records.import_id')
+                ->where(['billmanager_records.source_table' => $table, 'billmanager_imports.source_host' => $context->sourceHost])
+                ->where(function ($query) use ($ids, $context, $historicalImports) {
+                    $query->where(fn ($current) => $current->where('billmanager_records.import_id', $context->importId)
+                        ->whereIn('billmanager_records.source_id', $ids));
+                    foreach ($historicalImports as $import => $originalMappings) {
+                        $query->orWhere(fn ($original) => $original->where('billmanager_records.import_id', $import)
+                            ->whereIn('billmanager_records.source_id', $originalMappings->pluck('source_id')->all()));
+                    }
+                })->get(['billmanager_records.*'])->groupBy(['source_id', 'import_id']);
+            foreach ($ids as $id) {
+                $matches = $bySource->get($id);
+                if ($matches?->count() !== 1) {
+                    throw new RuntimeException('Customer mapping requires reconciliation');
                 }
-            })
-            ->get(['billmanager_records.*'])->groupBy('import_id');
-        $historical = $archives->get($mapping->import_id);
+                $result[$id] = [$matches->first(), $archives->get($id)];
+            }
+        }
+
+        return $result;
+    }
+
+    private function verifyCustomerArchive(object $mapping, array $source, string $table, ImportContext $context, ?Collection $archives): void
+    {
+        $historical = $archives?->get($mapping->import_id);
         if ($historical?->count() !== 1) {
             throw new RuntimeException('Customer mapping source lineage requires reconciliation');
         }
