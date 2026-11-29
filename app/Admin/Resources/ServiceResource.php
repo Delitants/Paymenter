@@ -226,7 +226,7 @@ class ServiceResource extends Resource
                     ->query(fn (Builder $query): Builder => $query
                         ->whereHas('product.server', fn (Builder $server) => $server->where('extension', 'Manual')->where('enabled', true))
                         ->whereIn('services.id', ExtensionOperation::where('status', 'pending')
-                            ->whereIn('kind', [PaidServiceLifecycle::KIND, ManualServiceWork::SCHEDULED])->select('service_id'))),
+                            ->whereIn('kind', [PaidServiceLifecycle::KIND, ManualServiceWork::SCHEDULED, ManualServiceWork::IMPORTED])->select('service_id'))),
                 SelectFilter::make('status')
                     ->label('Status')
                     ->options([

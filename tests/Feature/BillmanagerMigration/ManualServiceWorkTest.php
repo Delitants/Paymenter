@@ -7,6 +7,7 @@ use App\Helpers\ExtensionHelper;
 use App\Jobs\Server\PaidInvoiceJob;
 use App\Jobs\Server\SuspendJob;
 use App\Jobs\Server\TerminateJob;
+use App\Models\BillmanagerRecord;
 use App\Models\ExtensionOperation;
 use App\Models\Invoice;
 use App\Models\InvoiceItem;
@@ -16,6 +17,7 @@ use App\Models\Service;
 use App\Models\ServiceCancellation;
 use App\Models\User;
 use App\Services\Billing\InvoicePricing;
+use App\Services\BillmanagerMigration\ImportContext;
 use App\Services\BillmanagerMigration\MigrationHeldException;
 use App\Services\Service\ManualServiceWork;
 use Filament\Facades\Filament;
@@ -214,5 +216,77 @@ class ManualServiceWorkTest extends TestCase
         $this->assertTrue(ManualServiceWork::complete($service, $closure->id));
         $this->assertSame(Service::STATUS_CANCELLED, $service->fresh()->status);
         Queue::assertNotPushed(TerminateJob::class);
+    }
+
+    private function importedTask(Service $service, string $operation): ExtensionOperation
+    {
+        $source = '192.0.2.1';
+        $importId = DB::table('billmanager_imports')->insertGetId([
+            'source_host' => $source, 'snapshot_sha256' => hash('sha256', 'manual-fixture-' . $service->id),
+            'status' => 'prepared_partial',
+        ]);
+        $context = new ImportContext($importId, $source);
+        $serviceId = 1000 + $service->id;
+        $ownerId = 2000 + $service->id;
+        $taskId = 3000 + $service->id;
+        DB::table('billmanager_accounts')->insert(['source_account_id' => $ownerId, 'owner_user_id' => $service->user_id]);
+        $context->recordMapping('items', (string) $serviceId, 'services', $service->id);
+        $context->archive('service_tasks', (string) $taskId, [
+            'task' => $taskId, 'service' => $serviceId, 'owner' => $ownerId, 'kind' => $operation,
+            'operation' => 4000 + $service->id, 'source_status' => 5, 'target_route' => 'Manual',
+            'closed' => false, 'manual' => true,
+        ], $ownerId);
+        $archive = BillmanagerRecord::where('import_id', $importId)->where('source_table', 'service_tasks')->sole();
+        return ExtensionOperation::create([
+            'identity' => hash('sha256', 'billmanager-task:' . $source . ':' . $taskId),
+            'kind' => 'billmanager-task', 'status' => 'pending', 'extension_id' => $service->product->server_id,
+            'service_id' => $service->id, 'user_id' => $service->user_id, 'payload' => [
+                'action' => $operation, 'status' => $service->status, 'expires_at' => $service->getRawOriginal('expires_at'),
+                'user_id' => $service->user_id, 'product_id' => $service->product_id, 'plan_id' => $service->plan_id,
+                'cancellation_id' => null, 'archive_id' => $archive->id,
+            ],
+        ]);
+    }
+
+    public function test_imported_manual_close_suspend_and_resume_keep_the_source_term_and_do_not_post_payments(): void
+    {
+        $this->travelTo(now()->startOfDay());
+        Queue::fake();
+        $this->actingAs($this->operator());
+        foreach (['close' => Service::STATUS_CANCELLED, 'suspend' => Service::STATUS_SUSPENDED, 'resume' => Service::STATUS_ACTIVE] as $kind => $status) {
+            $expiry = $kind === 'resume' ? now()->addDays(20) : now()->subDays(5);
+            $service = $this->service(Service::STATUS_PENDING, $expiry);
+            $task = $this->importedTask($service, $kind);
+            $this->assertArrayHasKey($task->id, ManualServiceWork::options($service));
+            $this->assertTrue(ManualServiceWork::complete($service, $task->id));
+            $after = $service->fresh();
+            $this->assertSame($status, $after->status);
+            $this->assertEquals($expiry, $after->expires_at);
+            $this->assertSame(1, $after->product->stock);
+            $this->assertSame('complete', $task->fresh()->status);
+            $this->assertFalse(ManualServiceWork::complete($after, $task->id));
+        }
+        $this->assertSame(0, Invoice::count());
+        Queue::assertNothingPushed();
+        Http::assertNothingSent();
+    }
+
+    public function test_imported_resume_refuses_an_expired_term_and_rechecks_ownership(): void
+    {
+        $this->travelTo(now()->startOfDay());
+        $this->actingAs($this->operator());
+        $service = $this->service(Service::STATUS_PENDING, now()->subDay());
+        $task = $this->importedTask($service, 'resume');
+        try {
+            ManualServiceWork::complete($service, $task->id);
+            $this->fail('An expired imported term was activated');
+        } catch (\RuntimeException $error) {
+            $this->assertStringContainsString('paid-through date', $error->getMessage());
+        }
+        $this->assertSame(Service::STATUS_PENDING, $service->fresh()->status);
+        $this->assertSame('pending', $task->fresh()->status);
+        DB::table('billmanager_accounts')->where('owner_user_id', $service->user_id)
+            ->update(['owner_user_id' => User::factory()->create()->id]);
+        $this->assertSame([], ManualServiceWork::options($service));
     }
 }

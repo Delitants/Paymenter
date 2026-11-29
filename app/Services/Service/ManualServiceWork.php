@@ -4,6 +4,7 @@ namespace App\Services\Service;
 
 use App\Helpers\ExtensionHelper;
 use App\Helpers\NotificationHelper;
+use App\Models\BillmanagerRecord;
 use App\Models\ExtensionOperation;
 use App\Models\Invoice;
 use App\Models\InvoiceItem;
@@ -17,6 +18,14 @@ use RuntimeException;
 final class ManualServiceWork
 {
     public const SCHEDULED = 'manual-service';
+
+    public const IMPORTED = 'billmanager-task';
+
+    private const IMPORTED_STATUS = [
+        'close' => Service::STATUS_CANCELLED,
+        'suspend' => Service::STATUS_SUSPENDED,
+        'resume' => Service::STATUS_ACTIVE,
+    ];
 
     public static function applies(Service $service): bool
     {
@@ -57,7 +66,7 @@ final class ManualServiceWork
 
         $work = ExtensionOperation::where('service_id', $service->id)
             ->where('extension_id', $service->product->server_id)->where('user_id', $service->user_id)
-            ->where('status', 'pending')->whereIn('kind', [PaidServiceLifecycle::KIND, self::SCHEDULED])
+            ->where('status', 'pending')->whereIn('kind', [PaidServiceLifecycle::KIND, self::SCHEDULED, self::IMPORTED])
             ->orderBy('id')->get();
         if ($work->contains('kind', PaidServiceLifecycle::KIND)) {
             $work = $work->where('kind', PaidServiceLifecycle::KIND);
@@ -72,6 +81,20 @@ final class ManualServiceWork
                 };
 
                 return [$entry->id => $label];
+            }
+
+            if ($entry->kind === self::IMPORTED) {
+                $task = self::importedTask($service, $entry);
+                if (!$task) {
+                    return [];
+                }
+                $label = match ($task['kind']) {
+                    'close' => 'Close service',
+                    'suspend' => 'Suspend service',
+                    'resume' => 'Resume service',
+                };
+
+                return [$entry->id => $label . ' (BILLmanager task #' . $task['task'] . ')'];
             }
 
             $action = $entry->payload['action'] ?? '';
@@ -118,7 +141,7 @@ final class ManualServiceWork
                 }
                 $newService = $service->status === Service::STATUS_PENDING;
                 self::renew($service);
-                ExtensionOperation::where('service_id', $service->id)->where('kind', self::SCHEDULED)
+                ExtensionOperation::where('service_id', $service->id)->whereIn('kind', [self::SCHEDULED, self::IMPORTED])
                     ->where('status', 'pending')->update(['status' => 'superseded']);
                 if ($service->cancellation?->type === 'immediate') {
                     self::request($service, 'terminate');
@@ -132,6 +155,11 @@ final class ManualServiceWork
 
             if ($work->status === 'complete') {
                 return false;
+            }
+            if ($work->kind === self::IMPORTED) {
+                self::completeImported($service, $work);
+
+                return true;
             }
             $action = $work->payload['action'] ?? '';
             if ($work->kind !== self::SCHEDULED || $work->status !== 'pending' || !self::eligible($service, $action)
@@ -153,6 +181,60 @@ final class ManualServiceWork
 
             return true;
         });
+    }
+
+    public static function importedTerms(Service $service, string $action, int $archiveId): array
+    {
+        return self::terms($service, $action) + ['archive_id' => $archiveId];
+    }
+
+    private static function importedTask(Service $service, ExtensionOperation $work): ?array
+    {
+        $archiveId = $work->payload['archive_id'] ?? null;
+        $action = $work->payload['action'] ?? '';
+        if ($service->status !== Service::STATUS_PENDING || !is_int($archiveId) || !is_string($action) || !isset(self::IMPORTED_STATUS[$action])
+            || $work->invoice_item_id !== null || $work->payload !== self::importedTerms($service, $action, $archiveId)) {
+            return null;
+        }
+        $archive = BillmanagerRecord::where('source_table', BillmanagerRecord::SERVICE_TASKS)->find($archiveId);
+        $task = $archive?->payload;
+        if (!is_array($task) || ($task['kind'] ?? null) !== $action || ($task['target_route'] ?? null) !== 'Manual'
+            || ($task['source_status'] ?? null) !== 5 || ($task['manual'] ?? null) !== true || ($task['closed'] ?? null) !== false
+            || !is_int($task['task'] ?? null) || !is_int($task['service'] ?? null) || !is_int($task['owner'] ?? null)
+            || (string) $task['task'] !== (string) $archive->source_id || $task['owner'] !== (int) $archive->source_account_id) {
+            return null;
+        }
+        $source = DB::table('billmanager_imports')->where('id', $archive->import_id)->value('source_host');
+        $mapping = DB::table('billmanager_mappings')->where([
+            'source_host' => $source, 'source_table' => 'items', 'source_id' => (string) $task['service'],
+            'target_table' => 'services', 'target_id' => $service->id,
+        ]);
+        $owner = DB::table('billmanager_accounts')->where('source_account_id', $task['owner'])->where('owner_user_id', $service->user_id);
+        if (DB::transactionLevel() > 0) {
+            $mapping->lockForUpdate();
+            $owner->lockForUpdate();
+        }
+        if (!$source || !hash_equals(hash('sha256', self::IMPORTED . ':' . $source . ':' . $task['task']), $work->identity)
+            || !$mapping->first() || !$owner->first()) {
+            return null;
+        }
+
+        return $task;
+    }
+
+    private static function completeImported(Service $service, ExtensionOperation $work): void
+    {
+        $task = self::importedTask($service, $work);
+        if (!$task || $work->status !== 'pending' || PaidServiceLifecycle::pending($service)
+            || $service->invoices()->where('status', Invoice::STATUS_PENDING)->exists()) {
+            throw new RuntimeException('Review the imported task and current service before confirming the work');
+        }
+        if ($task['kind'] === 'resume' && (!$service->expires_at || !$service->expires_at->isFuture())) {
+            throw new RuntimeException('Reconcile the source paid-through date before resuming this service');
+        }
+        // Source billing already determined the term. Confirmation records the result of the manual work.
+        $service->update(['status' => self::IMPORTED_STATUS[$task['kind']]]);
+        $work->update(['status' => 'complete']);
     }
 
     private static function ready(Service $service): bool
