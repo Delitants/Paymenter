@@ -45,7 +45,13 @@ final class InactiveOpeningAuthority implements OpeningAuthority
 
     private OpeningFenceHistoryVerifier $historyVerifier;
 
-    public function __construct(private OpeningBundle $bundle, private string $approvalPath, private string $signaturePath, private OpeningProcessContext $process)
+    public function __construct(
+        private OpeningBundle $bundle,
+        private string $approvalPath,
+        private string $signaturePath,
+        private OpeningProcessContext $process,
+        private ?OpeningTargetState $targetState = null,
+    )
     {
         if (!$bundle->executable() || $bundle->target() !== $process->targetIdentity()) {
             throw new RuntimeException('An executable bundle for this operator target is required.');
@@ -163,7 +169,7 @@ final class InactiveOpeningAuthority implements OpeningAuthority
         $this->process->assertCurrent();
         if ($verification === null) {
             $graph = new ControlProofGraph;
-            $lineage = CaptureLineageVerifier::verify($this->bundle, $graph, $this->trust());
+            $lineage = CaptureLineageVerifier::verify($this->bundle, $graph, $this->trust(), $this->targetState?->preparation());
             $verification = ['lineage' => $lineage, 'originals' => clone $graph];
         } else {
             // The original capture controls are fixed. The live head below
@@ -267,7 +273,7 @@ final class InactiveOpeningAuthority implements OpeningAuthority
             $this->assertFenceCurrent();
         }
         $this->assertFinancialApprovalCurrent($evidence);
-        $report = $verification['lineage']['source_facts'] ?? (new OpeningPreparation)->sourceFacts($this->bundle);
+        $report = $verification['lineage']['source_facts'] ?? ($this->targetState?->preparation() ?? new OpeningPreparation)->sourceFacts($this->bundle);
         $this->assertAccountFacts($evidence, $report);
         if ($verification !== null) {
             $this->assertFinancialApprovalCurrent($evidence);

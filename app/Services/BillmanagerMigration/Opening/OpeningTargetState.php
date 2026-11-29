@@ -2,6 +2,8 @@
 
 namespace App\Services\BillmanagerMigration\Opening;
 
+use App\Services\BillmanagerMigration\BalancePreview;
+use App\Services\BillmanagerMigration\FinancialReconciler;
 use Illuminate\Support\Facades\DB;
 use RuntimeException;
 
@@ -11,6 +13,8 @@ final class OpeningTargetState
 
     private ?OpeningArchiveReadLock $archiveLock = null;
 
+    private ?OpeningPreparation $lockedPreparation = null;
+
     private array $lockedRows = [];
 
     public function lockArchives(): void
@@ -19,17 +23,25 @@ final class OpeningTargetState
             throw new RuntimeException('Opening archives are already locked.');
         }
         $this->archiveLock = OpeningArchiveReadLock::acquire(DB::connection());
+        $this->lockedPreparation = new OpeningPreparation(new BalancePreview(new FinancialReconciler($this->archiveLock)));
     }
 
     public function releaseArchives(): void
     {
         $this->lockedRows = [];
+        $this->archiveLock?->release();
         $this->archiveLock = null;
+        $this->lockedPreparation = null;
     }
 
     public function assertArchiveLocks(): void
     {
         $this->archiveLock?->assertCurrent(DB::connection());
+    }
+
+    public function preparation(): OpeningPreparation
+    {
+        return $this->lockedPreparation ?? new OpeningPreparation;
     }
 
     public function capture(int $schemaVersion = 1): array

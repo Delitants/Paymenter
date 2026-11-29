@@ -50,22 +50,23 @@ final class OpeningReceiptVerifier
         }
     }
 
-    public static function committedRows(OpeningBundle $bundle, AccountOpeningBatch $batch): array
+    public static function committedRows(OpeningBundle $bundle, AccountOpeningBatch $batch, ?OpeningTargetState $state = null): array
     {
         self::assertBatch($bundle, $batch);
         $receipts = AccountOpeningReceipt::where('batch_id', $batch->id)->orderBy('id')->get();
         $lineage = null;
         $originals = null;
         $trustPath = null;
+        $preparation = $state?->preparation();
         if ($bundle->usesCaptureLineage() && $receipts->isNotEmpty()) {
             $trustPath = config('account-opening.trust_path');
             if (!is_string($trustPath) || $trustPath === '') {
                 throw new RuntimeException('Original fence verification trust is required.');
             }
             $originals = new ControlProofGraph;
-            $lineage = CaptureLineageVerifier::verify($bundle, $originals, $trustPath);
+            $lineage = CaptureLineageVerifier::verify($bundle, $originals, $trustPath, $preparation);
         }
-        $source = $lineage['source_facts'] ?? (new OpeningPreparation)->sourceFacts($bundle);
+        $source = $lineage['source_facts'] ?? ($preparation ?? new OpeningPreparation)->sourceFacts($bundle);
         $historyVerifier = new OpeningFenceHistoryVerifier;
         $accounts = $source['accounts'];
         $attempts = (new OpeningAttemptJournal($batch->grant_sha256))->attempts($bundle);
@@ -207,7 +208,7 @@ final class OpeningReceiptVerifier
         if ($process->targetIdentity() !== $bundle->target()) {
             throw new RuntimeException('Verification target changed.');
         }
-        $rows = self::committedRows($bundle, $batch);
+        $rows = self::committedRows($bundle, $batch, $state);
         $baseline = StrictProofJson::decode(PrivateProofFile::read($bundle->reference('target_inventory'), 0)['bytes']);
         ($state ?? new OpeningTargetState)->assertExpected($baseline, $rows);
         $identities = array_map(fn ($row) => ['receipt_id' => $row['receipt_row']['id'], 'receipt_sha256' => $row['receipt_row']['receipt_sha256'], 'wallet_id' => $row['wallet_row']['id']], array_slice($rows, 1));

@@ -10,7 +10,7 @@ final class CaptureLineageVerifier
     private const RUNTIME_FIELDS = ['machine_id_sha256', 'runtime_realpath', 'db_database', 'db_socket_realpath', 'db_server_uuid_or_fingerprint'];
 
     /** @return array{epoch:array,collector:array,acceptance:array,capture_history:array,preparation_history:array,first_ready:array,source_facts:array,trust_sha256:string} */
-    public static function verify(OpeningBundle $bundle, ControlProofGraph $graph, string $trustPath): array
+    public static function verify(OpeningBundle $bundle, ControlProofGraph $graph, string $trustPath, ?OpeningPreparation $sourcePreparation = null): array
     {
         $data = $bundle->data();
         if (!$bundle->usesCaptureLineage()) {
@@ -84,7 +84,7 @@ final class CaptureLineageVerifier
         OpeningFenceHistoryVerifier::assertCoverage($capture, $collector['collection_started_at'], $collector['collection_completed_at'], $collector['collection_started_monotonic_ns'], $collector['collection_completed_monotonic_ns']);
         $snapshot = $bundle->snapshot();
         $population = $bundle->referenceRecord('population_review');
-        $facts = (new OpeningPreparation)->sourceFacts($bundle);
+        $facts = ($sourcePreparation ?? new OpeningPreparation)->sourceFacts($bundle);
         if ($collector['snapshot_sha256'] !== $snapshot->checksum() || $acceptance['snapshot_sha256'] !== $snapshot->checksum() || $collector['snapshot_captured_at'] !== $snapshot->capturedAt() ||
             $acceptance['source_population_fingerprint'] !== $population['sha256'] || $facts['population_fingerprint'] !== $population['sha256'] || $facts['snapshot_sha256'] !== $snapshot->checksum() || $facts['import_id'] !== $data['import_id']) {
             throw new RuntimeException('Completed capture does not match the exact native import and population.');

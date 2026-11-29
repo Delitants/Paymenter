@@ -2,6 +2,7 @@
 
 namespace Tests\Feature\BillmanagerMigration;
 
+use App\Models\User;
 use App\Services\BillmanagerMigration\Opening\OpeningBackupVerifier;
 use App\Services\BillmanagerMigration\Opening\OpeningBundle;
 use App\Services\BillmanagerMigration\Opening\OpeningPreparation;
@@ -138,6 +139,52 @@ class OpeningPreparationTest extends TestCase
         } finally {
             $connection->setEventDispatcher($original);
         }
+    }
+
+    public function test_only_locked_financial_archive_payloads_are_reused(): void
+    {
+        $fixture = MigrationFixture::input(MigrationFixture::olderService(), activityCutoff: '2022-01-01 00:00:00');
+        $bundle = OpeningBundle::load($fixture['path']);
+        $expected = (new OpeningPreparation)->prepare($bundle);
+        $differentOwner = User::factory()->create();
+        $state = new OpeningTargetState;
+        $state->lockArchives();
+        $preparation = $state->preparation();
+        $connection = DB::connection();
+        $archiveReads = static function () use ($connection): int {
+            return count(array_filter($connection->getQueryLog(), static fn ($query) => preg_match(
+                '/^select [`"]source_id[`"], [`"]source_account_id[`"], [`"]payload[`"] from [`"]billmanager_records[`"]/i',
+                $query['query']
+            )));
+        };
+        $connection->enableQueryLog();
+        try {
+            self::assertSame($expected, $preparation->prepare($bundle));
+            self::assertGreaterThan(0, $archiveReads());
+            $connection->flushQueryLog();
+            self::assertSame($expected, $preparation->prepare($bundle));
+            self::assertSame(0, $archiveReads(), 'Verified encrypted financial archives were read again under the same lock.');
+
+            DB::table('billmanager_accounts')->where('owner_user_id', $fixture['owner_id'])->update(['owner_user_id' => $differentOwner->id]);
+            try {
+                $preparation->prepare($bundle);
+                self::fail('A reused archive check hid a changed financial owner.');
+            } catch (RuntimeException $error) {
+                self::assertSame('Financial record mismatch: owner', $error->getMessage());
+            }
+            DB::table('billmanager_accounts')->where('owner_user_id', $differentOwner->id)->update(['owner_user_id' => $fixture['owner_id']]);
+        } finally {
+            $connection->disableQueryLog();
+            $connection->flushQueryLog();
+            $state->releaseArchives();
+        }
+        try {
+            $preparation->prepare($bundle);
+            self::fail('A released archive lock authorized reuse.');
+        } catch (RuntimeException $error) {
+            self::assertSame('Opening archive lock session changed.', $error->getMessage());
+        }
+        self::assertSame($expected, $state->preparation()->prepare($bundle));
     }
 
     public function test_all_target_rows_and_only_receipted_deltas_are_verified(): void

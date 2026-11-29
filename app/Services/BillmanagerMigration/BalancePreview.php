@@ -11,6 +11,8 @@ use RuntimeException;
 
 final class BalancePreview
 {
+    public function __construct(private readonly FinancialReconciler $financial = new FinancialReconciler) {}
+
     public function prepare(Snapshot $snapshot, ImportContext $context, string $activationCutoff, ?string $creditLimitPolicy = null): array
     {
         if ($creditLimitPolicy !== null && $creditLimitPolicy !== 'preserve') {
@@ -26,7 +28,7 @@ final class BalancePreview
         if ($snapshot->sourceHost() !== $context->sourceHost || !$import->exists()) {
             throw new RuntimeException('Balance preview snapshot lineage requires reconciliation');
         }
-        (new FinancialReconciler)->compare($snapshot, $context);
+        $this->financial->compare($snapshot, $context);
         $usersByAccount = [];
         foreach ($snapshot->rows('users') as $user) {
             $usersByAccount[(string) $user['account']][] = $user;

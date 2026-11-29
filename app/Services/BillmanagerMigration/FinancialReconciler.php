@@ -4,6 +4,7 @@ namespace App\Services\BillmanagerMigration;
 
 use App\Models\BillmanagerFinancialRecord;
 use App\Models\BillmanagerRecord;
+use App\Services\BillmanagerMigration\Opening\OpeningArchiveReadLock;
 use Brick\Math\BigDecimal;
 use Closure;
 use Illuminate\Database\Eloquent\Builder;
@@ -15,11 +16,17 @@ final class FinancialReconciler
 {
     private const READ_BATCH_SIZE = 128;
 
+    /** @var array{snapshot:Snapshot,import_id:int,count:int}|null */
+    private ?array $verifiedArchive = null;
+
+    public function __construct(private readonly ?OpeningArchiveReadLock $archiveLock = null) {}
+
     public function compare(Snapshot $snapshot, ImportContext $context): ImportReport
     {
         if ($snapshot->sourceHost() !== $context->sourceHost) {
             throw new RuntimeException('Snapshot source does not match import context');
         }
+        $this->archiveLock?->assertCurrent(DB::connection());
         $counts = [];
         $totals = [];
         $owners = [];
@@ -48,8 +55,27 @@ final class FinancialReconciler
         if ($records->count() !== array_sum($counts)) {
             throw new RuntimeException('Unexpected financial records');
         }
+        // The verified payloads belong to this snapshot and the still-owned local read lock.
+        $archived = $this->verifiedArchive !== null && $this->verifiedArchive['snapshot'] === $snapshot
+            && $this->verifiedArchive['import_id'] === $context->importId
+            ? $this->verifiedArchive['count']
+            : $this->compareArchive($snapshot, $context);
+        if ($this->archiveLock !== null) {
+            $this->archiveLock->assertCurrent(DB::connection());
+            $this->verifiedArchive = ['snapshot' => $snapshot, 'import_id' => $context->importId, 'count' => $archived];
+        }
+
+        return new ImportReport('verified', $counts + ['archive_rows' => $archived], totals: $totals);
+    }
+
+    private function compareArchive(Snapshot $snapshot, ImportContext $context): int
+    {
         $archived = 0;
         $archives = BillmanagerRecord::where('import_id', $context->importId);
+        if ($this->archiveLock !== null) {
+            $this->archiveLock->assertCurrent($archives->getQuery()->getConnection());
+            $archives->useWritePdo();
+        }
         $decoder = $archives->getModel();
         $columns = ['source_id', 'source_account_id', 'payload'];
         foreach ($this->pairedRecords($archives, static fn () => FinancialRows::archives($snapshot), $columns) as [[, , $account, $row], $record]) {
@@ -60,7 +86,7 @@ final class FinancialReconciler
             $archived++;
         }
 
-        return new ImportReport('verified', $counts + ['archive_rows' => $archived], totals: $totals);
+        return $archived;
     }
 
     /** Keep source order and the normal casts for callers that need models. */

@@ -104,7 +104,7 @@ class OpeningVersionCompatibilityTest extends TestCase
     public function test_activity_scoped_batch_and_receipt_bind_the_cutoff_and_keep_the_wallet_inactive(): void
     {
         $cutoff = '2022-01-01 00:00:00';
-        $p = CaptureProofFixture::ready(['activity_cutoff' => $cutoff, 'tables' => MigrationFixture::olderService()]);
+        $p = CaptureProofFixture::ready(['activity_cutoff' => $cutoff, 'tables' => MigrationFixture::olderService(), 'inventory_version' => 2]);
         self::assertSame(3, $p['data']['schema_version']);
         self::assertSame($cutoff, $p['approval']['activity_cutoff']);
         self::assertSame($cutoff, $p['bundle']->snapshot()->activityCutoff());
@@ -117,11 +117,23 @@ class OpeningVersionCompatibilityTest extends TestCase
         $authority = new InactiveOpeningAuthority($p['bundle'], $pair['payload']['path'], $pair['signature']['path'], $p['process']);
         $this->denied(fn () => $authority->assertApproved($evidence));
 
-        (new OpeningBatchOperator)->apply($p['bundle'], $p['approval_path'], $p['signature_path']);
+        $connection = DB::connection();
+        $archiveReads = static fn () => count(array_filter($connection->getQueryLog(), static fn ($query) =>
+            str_contains(str_replace(['`', '"'], '', $query['query']), 'select source_id, source_account_id, payload from billmanager_records')));
+        $connection->enableQueryLog();
+        try {
+            (new OpeningBatchOperator)->apply($p['bundle'], $p['approval_path'], $p['signature_path']);
+            self::assertSame(4, $archiveReads(), 'The two source archive tables are read before and once under the batch lock.');
+            $connection->flushQueryLog();
+            self::assertSame('sealed', (new OpeningReceiptVerifier)->verify($p['bundle'], AccountOpeningBatch::sole())['status']);
+            self::assertSame(2, $archiveReads(), 'An independent receipt verifier must reread the financial archive.');
+        } finally {
+            $connection->disableQueryLog();
+            $connection->flushQueryLog();
+        }
         $rows = OpeningReceiptVerifier::committedRows($p['bundle'], AccountOpeningBatch::sole());
         self::assertCount(2, $rows);
         self::assertSame($p['history']['history_ref'], $rows[1]['fence_history']);
-        self::assertSame('sealed', (new OpeningReceiptVerifier)->verify($p['bundle'], AccountOpeningBatch::sole())['status']);
         self::assertSame('12.3400', DB::table('account_wallets')->sole()->balance);
         self::assertFalse((bool) DB::table('account_wallets')->sole()->active);
     }

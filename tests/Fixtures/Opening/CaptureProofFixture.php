@@ -92,7 +92,8 @@ final class CaptureProofFixture
         $origin = time() - 30;
         $stamp = static fn (int $offset) => gmdate('Y-m-d\TH:i:s\Z', $origin + $offset);
         $activityCutoff = $overrides['activity_cutoff'] ?? null;
-        $p = AcceptedFixture::make(captured: $stamp(2), heartbeat: false, realBackup: true, tables: $overrides['tables'] ?? [], activityCutoff: $activityCutoff);
+        $p = AcceptedFixture::make(captured: $stamp(2), heartbeat: false, realBackup: true,
+            tables: $overrides['tables'] ?? [], inventoryVersion: $overrides['inventory_version'] ?? 1, activityCutoff: $activityCutoff);
         $readyOffset = time() - $origin;
         $runtime = OpeningProcessContext::runtimeTargetIdentity();
         $target = $p['process']->targetIdentity();

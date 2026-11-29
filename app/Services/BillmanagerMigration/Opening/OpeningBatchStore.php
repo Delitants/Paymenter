@@ -65,7 +65,7 @@ final class OpeningBatchStore
         }
         $existing = AccountOpeningReceipt::where('batch_id', $batch->id)->where('source_account', $evidence->sourceAccount)->where('currency', $evidence->currency)->lockForUpdate()->first();
         if ($existing) {
-            OpeningReceiptVerifier::committedRows($this->bundle, $batch);
+            OpeningReceiptVerifier::committedRows($this->bundle, $batch, $this->targetState);
 
             return $existing;
         }
@@ -84,7 +84,7 @@ final class OpeningBatchStore
 
     public function committed(AccountOpeningBatch $batch): array
     {
-        return OpeningReceiptVerifier::committedRows($this->bundle, $batch);
+        return OpeningReceiptVerifier::committedRows($this->bundle, $batch, $this->targetState);
     }
 
     public function seal(AccountOpeningBatch $batch, string $verificationHash): void

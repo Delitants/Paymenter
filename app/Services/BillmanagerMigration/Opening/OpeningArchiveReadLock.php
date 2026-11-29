@@ -15,7 +15,7 @@ final class OpeningArchiveReadLock
 
     private const DATABASE_IDENTITY = 'SELECT DATABASE(), @@hostname, @@server_id, @@socket, @@datadir, @@version';
 
-    private function __construct(private PDO $writer, private PDO $reader, private string $token, private int $session) {}
+    private function __construct(private PDO $writer, private ?PDO $reader, private string $token, private int $session) {}
 
     public static function acquire(Connection $connection): self
     {
@@ -65,7 +65,7 @@ final class OpeningArchiveReadLock
 
     public function fingerprint(OpeningTableInventory $inventory, string $table): array
     {
-        if (!$this->covers($table)) {
+        if ($this->reader === null || !$this->covers($table)) {
             throw new RuntimeException('The requested opening table is outside the archive locks.');
         }
 
@@ -74,10 +74,17 @@ final class OpeningArchiveReadLock
 
     public function assertCurrent(Connection $connection): void
     {
-        $row = $this->reader->query("SELECT CONNECTION_ID(), IS_USED_LOCK('" . $this->token . "'), @@autocommit")->fetch(PDO::FETCH_NUM);
-        if ($connection->getPdo() !== $this->writer || !$row ||
-            array_map('intval', $row) !== [$this->session, $this->session, 0]) {
+        if ($this->reader === null || $connection->getPdo() !== $this->writer) {
             throw new RuntimeException('Opening archive lock session changed.');
         }
+        $row = $this->reader->query("SELECT CONNECTION_ID(), IS_USED_LOCK('" . $this->token . "'), @@autocommit")->fetch(PDO::FETCH_NUM);
+        if (!$row || array_map('intval', $row) !== [$this->session, $this->session, 0]) {
+            throw new RuntimeException('Opening archive lock session changed.');
+        }
+    }
+
+    public function release(): void
+    {
+        $this->reader = null;
     }
 }

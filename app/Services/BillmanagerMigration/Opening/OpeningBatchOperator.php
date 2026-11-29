@@ -46,7 +46,8 @@ final class OpeningBatchOperator
             throw new RuntimeException('A genuine isolated batch operator and complete executable scope are required.');
         }
         $this->bundle = $bundle;
-        $this->authority = new InactiveOpeningAuthority($bundle, $approvalPath, $signaturePath, $process);
+        $state = $this->targetState = new OpeningTargetState;
+        $this->authority = new InactiveOpeningAuthority($bundle, $approvalPath, $signaturePath, $process, $state);
         $this->lock();
         try {
             $this->batch = AccountOpeningBatch::where('bundle_sha256', $bundle->digest())->first();
@@ -60,7 +61,6 @@ final class OpeningBatchOperator
             $journal = new OpeningAttemptJournal($this->authority->grantHash());
             $baseline = $this->baseline = StrictProofJson::decode(PrivateProofFile::read($bundle->reference('target_inventory'), 0)['bytes']);
             $usesCaptureLineage = $bundle->usesCaptureLineage();
-            $state = $this->targetState = new OpeningTargetState;
             if ($baseline['schema_version'] === 2) {
                 $state->lockArchives();
             }
@@ -88,7 +88,7 @@ final class OpeningBatchOperator
             }
             $verified = (new OpeningReceiptVerifier)->verify($bundle, $this->batch, $state);
             $replayed = $verified['committed'];
-            foreach (OpeningReceiptVerifier::committedRows($bundle, $this->batch) as $row) {
+            foreach (OpeningReceiptVerifier::committedRows($bundle, $this->batch, $state) as $row) {
                 if (isset($row['fence'])) {
                     if ($usesCaptureLineage) {
                         $this->authority->assertRecordedFenceNotBefore($row['fence'], $row['fence_history']);
@@ -257,7 +257,7 @@ final class OpeningBatchOperator
     {
         self::assertAccountScope($authority, $evidence);
         $scope = self::$active;
-        $rows = OpeningReceiptVerifier::committedRows($scope->bundle, $scope->batch);
+        $rows = OpeningReceiptVerifier::committedRows($scope->bundle, $scope->batch, $scope->targetState);
         $matches = array_filter(array_slice($rows, 1), fn ($row) => $row['receipt_row']['source_account'] === $evidence->sourceAccount && $row['receipt_row']['currency'] === $evidence->currency && $row['receipt_row']['attempt_sha256'] === $scope->attempt);
         if (count($matches) !== 1) {
             throw new RuntimeException('An opening must commit with its exact durable receipt.');

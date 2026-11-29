@@ -12,6 +12,8 @@ use RuntimeException;
 
 final class OpeningPreparation
 {
+    public function __construct(private readonly BalancePreview $balancePreview = new BalancePreview) {}
+
     public function prepare(OpeningBundle $bundle): array
     {
         return $this->prepareInternal($bundle, true);
@@ -61,7 +63,7 @@ final class OpeningPreparation
         $activity = $snapshot->hasActivityScope();
         $policy = $bundle->policy();
         $context = $bundle->context();
-        $preview = (new BalancePreview)->prepare($snapshot, $context, $data['activation_cutoff'], 'preserve');
+        $preview = $this->balancePreview->prepare($snapshot, $context, $data['activation_cutoff'], 'preserve');
         $populationBytes = PrivateProofFile::read($bundle->reference('population_review'), 0)['bytes'];
         $population = StrictProofJson::decode($populationBytes);
         $idLists = ['selected_account_ids', 'eligible_account_ids', 'eligible_source_user_ids'];
