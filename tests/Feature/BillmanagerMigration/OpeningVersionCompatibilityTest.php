@@ -10,6 +10,8 @@ use App\Services\BillmanagerMigration\Opening\OpeningBundle;
 use App\Services\BillmanagerMigration\Opening\OpeningPreparation;
 use App\Services\BillmanagerMigration\Opening\OpeningReceiptVerifier;
 use App\Services\BillmanagerMigration\Opening\OpeningTargetState;
+use Illuminate\Database\Events\QueryExecuted;
+use Illuminate\Database\Events\TransactionCommitted;
 use Illuminate\Support\Facades\DB;
 use PHPUnit\Framework\Attributes\Group;
 use RuntimeException;
@@ -120,9 +122,24 @@ class OpeningVersionCompatibilityTest extends TestCase
         $connection = DB::connection();
         $archiveReads = static fn () => count(array_filter($connection->getQueryLog(), static fn ($query) =>
             str_contains(str_replace(['`', '"'], '', $query['query']), 'select source_id, source_account_id, payload from billmanager_records')));
+        $sourceReplaysAfterReceipt = null;
+        $connection->getEventDispatcher()->listen(TransactionCommitted::class, static function (TransactionCommitted $event) use ($connection, &$sourceReplaysAfterReceipt) {
+            if ($event->connection !== $connection || $connection->transactionLevel() !== 0 || $sourceReplaysAfterReceipt !== null) {
+                return;
+            }
+            foreach ($connection->getQueryLog() as $query) {
+                $sql = str_replace(['`', '"'], '', $query['query']);
+                if (str_starts_with($sql, 'insert into account_opening_receipts ')) {
+                    $sourceReplaysAfterReceipt = 0;
+                } elseif ($sourceReplaysAfterReceipt !== null && str_starts_with($sql, 'select user_id, source_user_id from billmanager_members where account_id = ')) {
+                    $sourceReplaysAfterReceipt++;
+                }
+            }
+        });
         $connection->enableQueryLog();
         try {
             (new OpeningBatchOperator)->apply($p['bundle'], $p['approval_path'], $p['signature_path']);
+            self::assertSame(1, $sourceReplaysAfterReceipt, 'Only the final approval rebuilds source facts after the receipt insert.');
             self::assertSame(4, $archiveReads(), 'The two source archive tables are read before and once under the batch lock.');
             $connection->flushQueryLog();
             self::assertSame('sealed', (new OpeningReceiptVerifier)->verify($p['bundle'], AccountOpeningBatch::sole())['status']);
@@ -155,5 +172,32 @@ class OpeningVersionCompatibilityTest extends TestCase
             }
         }
         self::assertSame($bundle->snapshot(), OpeningBundle::load($fixture['path'])->snapshot());
+    }
+
+    public function test_activity_rejects_changed_preparation_after_receipt_insert(): void
+    {
+        $p = CaptureProofFixture::ready(['activity_cutoff' => '2022-01-01 00:00:00', 'tables' => MigrationFixture::olderService(), 'inventory_version' => 2]);
+        $path = $p['bundle']->reference('preparation');
+        $original = file_get_contents($path);
+        $changed = false;
+        DB::listen(static function (QueryExecuted $event) use ($path, $original, &$changed) {
+            if (!$changed && str_starts_with(str_replace(['`', '"'], '', $event->sql), 'insert into account_opening_receipts ')) {
+                ProofFactory::write($path, $original . "\n");
+                $changed = true;
+            }
+        });
+        try {
+            (new OpeningBatchOperator)->apply($p['bundle'], $p['approval_path'], $p['signature_path']);
+            self::fail('The batch committed after its source preparation changed.');
+        } catch (RuntimeException $error) {
+            self::assertSame('Opening evidence bytes changed.', $error->getMessage());
+        } finally {
+            ProofFactory::write($path, $original);
+        }
+        self::assertTrue($changed);
+        self::assertSame(0, DB::table('account_opening_receipts')->count());
+        self::assertSame(0, DB::table('account_wallets')->count());
+        self::assertSame(0, DB::table('credits')->count());
+        self::assertSame('opening', AccountOpeningBatch::sole()->state);
     }
 }

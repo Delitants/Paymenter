@@ -52,6 +52,19 @@ final class OpeningReceiptVerifier
 
     public static function committedRows(OpeningBundle $bundle, AccountOpeningBatch $batch, ?OpeningTargetState $state = null): array
     {
+        return self::verifyRows($bundle, $batch, $state, null);
+    }
+
+    public static function committingRows(OpeningBundle $bundle, AccountOpeningBatch $batch, OpeningTargetState $state, InactiveOpeningAuthority $authority, OpeningEvidence $evidence): array
+    {
+        // The current transaction already verified the original source facts.
+        // The authority still rebuilds them before committing the account.
+        return self::verifyRows($bundle, $batch, $state, $authority->captureForReceipt($bundle, $state, $evidence));
+    }
+
+    /** @param array{lineage:array, originals:ControlProofGraph}|null $capture */
+    private static function verifyRows(OpeningBundle $bundle, AccountOpeningBatch $batch, ?OpeningTargetState $state, ?array $capture): array
+    {
         self::assertBatch($bundle, $batch);
         $receipts = AccountOpeningReceipt::where('batch_id', $batch->id)->orderBy('id')->get();
         $lineage = null;
@@ -63,8 +76,8 @@ final class OpeningReceiptVerifier
             if (!is_string($trustPath) || $trustPath === '') {
                 throw new RuntimeException('Original fence verification trust is required.');
             }
-            $originals = new ControlProofGraph;
-            $lineage = CaptureLineageVerifier::verify($bundle, $originals, $trustPath, $preparation);
+            $originals = $capture === null ? new ControlProofGraph : clone $capture['originals'];
+            $lineage = $capture['lineage'] ?? CaptureLineageVerifier::verify($bundle, $originals, $trustPath, $preparation);
         }
         $source = $lineage['source_facts'] ?? ($preparation ?? new OpeningPreparation)->sourceFacts($bundle);
         $historyVerifier = new OpeningFenceHistoryVerifier;

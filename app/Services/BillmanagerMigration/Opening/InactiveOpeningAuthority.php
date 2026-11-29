@@ -263,6 +263,18 @@ final class InactiveOpeningAuthority implements OpeningAuthority
     }
 
     /** @return array{lineage:array, originals:ControlProofGraph}|null */
+    public function captureForReceipt(OpeningBundle $bundle, ?OpeningTargetState $state, OpeningEvidence $evidence): ?array
+    {
+        $this->assertScope($evidence);
+        OpeningBatchOperator::assertAccountScope($this, $evidence);
+        if ($bundle !== $this->bundle || $state !== $this->targetState) {
+            throw new RuntimeException('Receipt verification requires the original opening scope.');
+        }
+
+        return $this->accountVerification;
+    }
+
+    /** @return array{lineage:array, originals:ControlProofGraph}|null */
     private function verifyApproval(OpeningEvidence $evidence): ?array
     {
         $this->assertAcceptedRelease();

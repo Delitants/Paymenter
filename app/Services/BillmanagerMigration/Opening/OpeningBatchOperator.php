@@ -257,7 +257,7 @@ final class OpeningBatchOperator
     {
         self::assertAccountScope($authority, $evidence);
         $scope = self::$active;
-        $rows = OpeningReceiptVerifier::committedRows($scope->bundle, $scope->batch, $scope->targetState);
+        $rows = OpeningReceiptVerifier::committingRows($scope->bundle, $scope->batch, $scope->targetState, $authority, $evidence);
         $matches = array_filter(array_slice($rows, 1), fn ($row) => $row['receipt_row']['source_account'] === $evidence->sourceAccount && $row['receipt_row']['currency'] === $evidence->currency && $row['receipt_row']['attempt_sha256'] === $scope->attempt);
         if (count($matches) !== 1) {
             throw new RuntimeException('An opening must commit with its exact durable receipt.');
