@@ -307,6 +307,17 @@ final class InactiveOpeningAuthority implements OpeningAuthority
         }
     }
 
+    private function assertCommitSourcesCurrent(OpeningEvidence $evidence): void
+    {
+        $this->assertScope($evidence);
+        $this->assertAcceptedRelease();
+        foreach (['preparation_input', 'preparation', 'policy', 'population_review', 'target_inventory'] as $name) {
+            $this->bundle->reference($name);
+        }
+        $this->bundle->reference('target_sql');
+        $this->assertAccountFacts($evidence, $this->accountVerification['lineage']['source_facts']);
+    }
+
     private function assertFinancialApprovalCurrent(OpeningEvidence $evidence, ?string $verifiedSnapshotHash = null): void
     {
         $current = PrivateProofFile::read($this->approvalPath, 0);
@@ -380,13 +391,16 @@ final class InactiveOpeningAuthority implements OpeningAuthority
                     }
                     $result = $write($this->permit);
                     $this->permit->assertFor($evidence);
-                    if (OpeningBatchOperator::ownsAccount($this, $evidence) ||
+                    $batchAccount = OpeningBatchOperator::ownsAccount($this, $evidence);
+                    if ($batchAccount ||
                         AccountWallet::where('user_id', $evidence->ownerId)->where('currency_code', $evidence->currency)->exists()) {
+                        if ($batchAccount && $this->accountVerification !== null) {
+                            $this->assertCommitSourcesCurrent($evidence);
+                        }
+                        // Compare the current database to its accepted inventory
+                        // after the release and source proof files were reread.
                         OpeningBatchOperator::assertAccountCommitted($this, $evidence);
-                    }
-                    // Recheck the complete source and installed release in
-                    // this same transaction before the final live checks.
-                    if ($this->accountVerification !== null) {
+                    } elseif ($this->accountVerification !== null) {
                         $this->verifyApproval($evidence);
                     }
                     $this->assertFenceCurrent();

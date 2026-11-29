@@ -148,7 +148,7 @@ class OpeningVersionCompatibilityTest extends TestCase
         $connection->enableQueryLog();
         try {
             (new OpeningBatchOperator)->apply($p['bundle'], $p['approval_path'], $p['signature_path']);
-            self::assertSame(1, $sourceReplaysAfterReceipt, 'Only the final approval rebuilds source facts after the receipt insert.');
+            self::assertSame(0, $sourceReplaysAfterReceipt, 'Use the current inventory to verify the prepared source facts after receipt insertion.');
             self::assertSame(5, $replaysOutsideTransaction, 'Use the verified receipts for the pre-opening inventory comparison.');
             self::assertSame(4, $archiveReads(), 'The two source archive tables are read before and once under the batch lock.');
             $connection->flushQueryLog();
@@ -225,6 +225,7 @@ class OpeningVersionCompatibilityTest extends TestCase
             'preparation' => ['preparation', 'Opening evidence bytes changed.'],
             'snapshot' => ['snapshot', 'Opening evidence bytes changed.'],
             'checksum' => ['snapshot_checksum', 'Opening snapshot checksum changed.'],
+            'baseline SQL' => ['target_sql', 'Opening evidence bytes changed.'],
         ];
     }
 
@@ -254,5 +255,32 @@ class OpeningVersionCompatibilityTest extends TestCase
         self::assertSame(0, DB::table('account_wallets')->count());
         self::assertSame(0, DB::table('credits')->count());
         self::assertSame('opening', AccountOpeningBatch::sole()->state);
+    }
+
+    public function test_activity_rejects_an_inventory_change_during_final_release_readback(): void
+    {
+        $p = CaptureProofFixture::ready(['activity_cutoff' => '2022-01-01 00:00:00', 'tables' => MigrationFixture::olderService(), 'inventory_version' => 2]);
+        $owner = DB::table('users')->where('id', $p['owner_id']);
+        $original = $owner->value('email');
+        $releaseReads = null;
+        DB::listen(static function (QueryExecuted $event) use ($owner, &$releaseReads) {
+            $sql = str_replace(['`', '"'], '', $event->sql);
+            if (str_starts_with($sql, 'insert into account_opening_receipts ')) {
+                $releaseReads = 0;
+            } elseif ($releaseReads !== null && $sql === 'select * from settings order by id asc' && ++$releaseReads === 2) {
+                $owner->update(['email' => 'changed-during-final-check@example.invalid']);
+            }
+        });
+        try {
+            (new OpeningBatchOperator)->apply($p['bundle'], $p['approval_path'], $p['signature_path']);
+            self::fail('An opening committed after its target inventory changed.');
+        } catch (RuntimeException $error) {
+            self::assertSame('Unreceipted target state changed.', $error->getMessage());
+        }
+        self::assertSame(2, $releaseReads);
+        self::assertSame($original, $owner->value('email'));
+        self::assertSame(0, DB::table('account_opening_receipts')->count());
+        self::assertSame(0, DB::table('account_wallets')->count());
+        self::assertSame(0, DB::table('credits')->count());
     }
 }
