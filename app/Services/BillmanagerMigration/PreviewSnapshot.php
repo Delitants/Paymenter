@@ -33,7 +33,9 @@ final class PreviewSnapshot
 
     private const KEYS = ['users' => 'm.user_id', 'services' => 's.id', 'tickets' => 't.id', 'finance' => 'id'];
 
-    private function __construct(private readonly Connection $database) {}
+    private const PROFILE_MAX_BYTES = 128 * 1024;
+
+    private function __construct(private readonly Connection $database, private readonly ?array $scope) {}
 
     private static function file(): string
     {
@@ -54,12 +56,12 @@ final class PreviewSnapshot
     private static function connectionSettings(): array
     {
         $file = self::file();
-        if (!is_file($file) || !is_readable($file) || filesize($file) > 4096) {
+        if (!is_file($file) || !is_readable($file) || filesize($file) > self::PROFILE_MAX_BYTES) {
             throw new RuntimeException('The BILLmanager preview connection is unavailable.');
         }
 
-        $contents = file_get_contents($file, length: 4097);
-        if ($contents === false || strlen($contents) > 4096) {
+        $contents = file_get_contents($file, length: self::PROFILE_MAX_BYTES + 1);
+        if ($contents === false || strlen($contents) > self::PROFILE_MAX_BYTES) {
             throw new RuntimeException('The BILLmanager preview connection is unavailable.');
         }
 
@@ -76,7 +78,30 @@ final class PreviewSnapshot
             throw new RuntimeException('The BILLmanager copy is already serving the application.');
         }
 
+        if (array_key_exists('scope', $settings)) {
+            self::validateScope($settings['scope']);
+        }
+
         return $settings;
+    }
+
+    private static function validateScope(mixed $scope): void
+    {
+        if (!is_array($scope) || count($scope) !== count(self::KEYS) || array_diff_key(self::KEYS, $scope)) {
+            throw new RuntimeException('The BILLmanager preview scope is invalid.');
+        }
+        foreach ($scope as $ids) {
+            if (!is_array($ids) || !array_is_list($ids)) {
+                throw new RuntimeException('The BILLmanager preview scope is invalid.');
+            }
+            $seen = [];
+            foreach ($ids as $id) {
+                if (!is_int($id) || $id < 1 || isset($seen[$id])) {
+                    throw new RuntimeException('The BILLmanager preview scope contains an invalid record ID.');
+                }
+                $seen[$id] = true;
+            }
+        }
     }
 
     public static function open(): self
@@ -93,7 +118,7 @@ final class PreviewSnapshot
             'charset' => 'utf8mb4',
             'collation' => 'utf8mb4_unicode_ci',
             'options' => [PDO::MYSQL_ATTR_INIT_COMMAND => 'SET SESSION TRANSACTION READ ONLY'],
-        ]));
+        ]), $settings['scope'] ?? null);
     }
 
     public function counts(): array
@@ -128,7 +153,7 @@ final class PreviewSnapshot
 
     private function query(string $dataset): Builder
     {
-        return match ($dataset) {
+        $query = match ($dataset) {
             'users' => $this->database->table('billmanager_members as m')
                 ->join('users as u', 'u.id', '=', 'm.user_id')
                 ->join('billmanager_accounts as a', 'a.id', '=', 'm.account_id')
@@ -147,5 +172,7 @@ final class PreviewSnapshot
                 ->select(array_keys(self::COLUMNS['finance'])),
             default => throw new InvalidArgumentException('Unknown BILLmanager preview dataset.'),
         };
+
+        return $this->scope === null ? $query : $query->whereIntegerInRaw(self::KEYS[$dataset], $this->scope[$dataset]);
     }
 }
