@@ -92,6 +92,7 @@ class SnapshotTest extends TestCase
             'source_host' => '192.0.2.10',
             'captured_at_utc' => '2026-09-28T10:00:00Z',
             'activity_cutoff' => '2022-01-01 00:00:00',
+            'source_timezone' => 'America/New_York',
             'consistent_snapshot' => true,
             'tables' => array_replace([
                 'accounts' => [['id' => '21', 'registration_date' => '2020-01-01']],
@@ -137,6 +138,28 @@ class SnapshotTest extends TestCase
         $this->expectException(\InvalidArgumentException::class);
         $this->expectExceptionMessage('activity cutoff');
         Snapshot::fromBytes($payload, hash('sha256', $payload), '192.0.2.10', '2022-01-01 00:00:00', activityScope: true);
+    }
+
+    public function test_future_expiry_of_a_closed_service_is_not_observed_activity(): void
+    {
+        $payload = $this->activitySnapshot([
+            'historical_items' => [['id' => '31', 'account' => '21', 'status' => '4', 'opendate' => '2020-01-01',
+                'expiredate' => '2026-09-28 06:00:01']],
+        ]);
+
+        $this->expectException(\InvalidArgumentException::class);
+        $this->expectExceptionMessage('activity cutoff');
+        Snapshot::fromBytes($payload, hash('sha256', $payload), '192.0.2.10', '2022-01-01 00:00:00', activityScope: true);
+    }
+
+    public function test_activity_in_the_capture_second_qualifies_in_source_time(): void
+    {
+        $payload = $this->activitySnapshot([
+            'historical_items' => [['id' => '31', 'account' => '21', 'status' => '4', 'updatedate' => '2026-09-28 06:00:00.350']],
+        ]);
+
+        $snapshot = Snapshot::fromBytes($payload, hash('sha256', $payload), '192.0.2.10', '2022-01-01 00:00:00', activityScope: true);
+        $this->assertCount(1, $snapshot->rows('accounts'));
     }
 
     public function test_activity_snapshot_requires_explicit_selection(): void

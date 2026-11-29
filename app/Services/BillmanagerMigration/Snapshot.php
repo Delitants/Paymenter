@@ -3,6 +3,7 @@
 namespace App\Services\BillmanagerMigration;
 
 use DateTimeImmutable;
+use DateTimeZone;
 use InvalidArgumentException;
 
 final class Snapshot
@@ -73,13 +74,31 @@ final class Snapshot
         if (($data['consistent_snapshot'] ?? false) !== true || !$boundary || $boundary->format('Y-m-d H:i:s') !== $cutoff) {
             throw new InvalidArgumentException('Invalid activity cutoff or source snapshot');
         }
+        $capturedAt = $data['captured_at_utc'] ?? null;
+        $sourceZone = $data['source_timezone'] ?? 'UTC';
+        if (!is_string($capturedAt) || !preg_match('/^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:Z|\+00:00)$/D', $capturedAt, $clock)
+            || !is_string($sourceZone)) {
+            throw new InvalidArgumentException('Invalid activity snapshot capture clock');
+        }
+        $capture = DateTimeImmutable::createFromFormat('!Y-m-d\TH:i:s', $clock[1], new DateTimeZone('UTC'));
+        if (!$capture || $capture->format('Y-m-d\TH:i:s') !== $clock[1]) {
+            throw new InvalidArgumentException('Invalid activity snapshot capture clock');
+        }
+        try {
+            $through = $capture->setTimezone(new DateTimeZone($sourceZone))->format('Y-m-d H:i:s');
+        } catch (\Exception $error) {
+            throw new InvalidArgumentException('Invalid activity snapshot source timezone', previous: $error);
+        }
+        if ($cutoff > $through) {
+            throw new InvalidArgumentException('Activity cutoff follows the source capture');
+        }
         $tables = $data['tables'];
-        $recent = static function (mixed ...$dates) use ($cutoff): bool {
+        $recent = static function (mixed ...$dates) use ($cutoff, $through): bool {
             foreach ($dates as $date) {
                 if (is_string($date) && preg_match('/^(\d{4})-(\d{2})-(\d{2})(?: (?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{1,6})?)?$/D', $date, $parts)
                     && checkdate((int) $parts[2], (int) $parts[3], (int) $parts[1])) {
-                    $timestamp = strlen($date) === 10 ? $date . ' 00:00:00' : $date;
-                    if ($timestamp >= $cutoff) {
+                    $timestamp = strlen($date) === 10 ? $date . ' 00:00:00' : substr($date, 0, 19);
+                    if ($timestamp >= $cutoff && $timestamp <= $through) {
                         return true;
                     }
                 }
