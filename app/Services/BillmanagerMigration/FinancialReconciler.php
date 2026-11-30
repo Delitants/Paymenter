@@ -16,8 +16,8 @@ final class FinancialReconciler
 {
     private const READ_BATCH_SIZE = 128;
 
-    /** @var array{snapshot:Snapshot,import_id:int,count:int}|null */
-    private ?array $verifiedArchive = null;
+    /** @var array{snapshot:Snapshot,import_id:int,owners:array,counts:array,totals:array}|null */
+    private ?array $verified = null;
 
     public function __construct(private readonly ?OpeningArchiveReadLock $archiveLock = null) {}
 
@@ -27,10 +27,26 @@ final class FinancialReconciler
             throw new RuntimeException('Snapshot source does not match import context');
         }
         $this->archiveLock?->assertCurrent(DB::connection());
+        $verified = $this->verified;
+        if ($this->archiveLock !== null && $verified !== null && $verified['snapshot'] === $snapshot && $verified['import_id'] === $context->importId) {
+            // The financial tables are locked. Account ownership is outside that lock.
+            foreach ($verified['owners'] as $account => $owner) {
+                if ((int) $this->readOwner($context, $account) !== (int) $owner) {
+                    throw new RuntimeException('Financial record mismatch: owner');
+                }
+            }
+            $this->archiveLock->assertCurrent(DB::connection());
+
+            return new ImportReport('verified', $verified['counts'], totals: $verified['totals']);
+        }
+
         $counts = [];
         $totals = [];
         $owners = [];
         $records = BillmanagerFinancialRecord::where('import_id', $context->importId);
+        if ($this->archiveLock !== null) {
+            $records->useWritePdo();
+        }
         $sourceRecords = static function () use ($snapshot) {
             foreach (FinancialRows::records($snapshot) as $record) {
                 yield [$record['source_table'], $record['source_id'], $record];
@@ -43,7 +59,7 @@ final class FinancialReconciler
                 }
             }
             $account = $expected['source_account_id'];
-            $owner = $owners[$account] ??= DB::table('billmanager_accounts')->where('id', $context->mappedId('accounts', (string) $account))->value('owner_user_id');
+            $owner = $owners[$account] ??= $this->readOwner($context, $account);
             if ((int) $native->user_id !== (int) $owner) {
                 throw new RuntimeException('Financial record mismatch: owner');
             }
@@ -55,17 +71,32 @@ final class FinancialReconciler
         if ($records->count() !== array_sum($counts)) {
             throw new RuntimeException('Unexpected financial records');
         }
-        // The verified payloads belong to this snapshot and the still-owned local read lock.
-        $archived = $this->verifiedArchive !== null && $this->verifiedArchive['snapshot'] === $snapshot
-            && $this->verifiedArchive['import_id'] === $context->importId
-            ? $this->verifiedArchive['count']
-            : $this->compareArchive($snapshot, $context);
+        $counts['archive_rows'] = $this->compareArchive($snapshot, $context);
         if ($this->archiveLock !== null) {
             $this->archiveLock->assertCurrent(DB::connection());
-            $this->verifiedArchive = ['snapshot' => $snapshot, 'import_id' => $context->importId, 'count' => $archived];
+            $this->verified = ['snapshot' => $snapshot, 'import_id' => $context->importId,
+                'owners' => $owners, 'counts' => $counts, 'totals' => $totals];
         }
 
-        return new ImportReport('verified', $counts + ['archive_rows' => $archived], totals: $totals);
+        return new ImportReport('verified', $counts, totals: $totals);
+    }
+
+    private function readOwner(ImportContext $context, int $sourceAccountId): ?int
+    {
+        if ($this->archiveLock === null) {
+            $owner = DB::table('billmanager_accounts')->where('id', $context->mappedId('accounts', (string) $sourceAccountId))->value('owner_user_id');
+        } else {
+            // A locking read sees committed ownership changes in an opening transaction.
+            $owner = DB::table('billmanager_mappings as mapping')
+                ->join('billmanager_accounts as account', 'account.id', '=', 'mapping.target_id')
+                ->where('mapping.source_host', $context->sourceHost)
+                ->where('mapping.source_table', 'accounts')
+                ->where('mapping.source_id', (string) $sourceAccountId)
+                ->sharedLock()
+                ->value('account.owner_user_id');
+        }
+
+        return $owner === null ? null : (int) $owner;
     }
 
     private function compareArchive(Snapshot $snapshot, ImportContext $context): int

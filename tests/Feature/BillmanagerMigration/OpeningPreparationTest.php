@@ -195,22 +195,49 @@ class OpeningPreparationTest extends TestCase
                 $query['query']
             )));
         };
+        $financialReads = static function () use ($connection): int {
+            return count(array_filter($connection->getQueryLog(), static fn ($query) => preg_match(
+                '/^select .* from [`"]billmanager_financial_records[`"]/i',
+                $query['query']
+            )));
+        };
         $connection->enableQueryLog();
         try {
             self::assertSame($expected, $preparation->prepare($bundle));
             self::assertGreaterThan(0, $archiveReads());
+            self::assertGreaterThan(0, $financialReads());
             $connection->flushQueryLog();
             self::assertSame($expected, $preparation->prepare($bundle));
             self::assertSame(0, $archiveReads(), 'Verified encrypted financial archives were read again under the same lock.');
+            self::assertSame(0, $financialReads(), 'Verified financial records were read again under the same lock.');
 
-            DB::table('billmanager_accounts')->where('owner_user_id', $fixture['owner_id'])->update(['owner_user_id' => $differentOwner->id]);
+            $accountId = $fixture['context']->mappedId('accounts', '10');
+            self::assertNotNull($accountId);
+            $other = DB::build([...$connection->getConfig(), 'name' => 'financial-owner-fixture']);
             try {
-                $preparation->prepare($bundle);
-                self::fail('A reused archive check hid a changed financial owner.');
-            } catch (RuntimeException $error) {
-                self::assertSame('Financial record mismatch: owner', $error->getMessage());
+                self::assertNotSame($connection->getPdo(), $other->getPdo());
+                self::assertSame($connection, DB::connection());
+                $connection->statement('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ');
+                $connection->beginTransaction();
+                try {
+                    $account = $connection->table('billmanager_accounts')->where('id', $accountId);
+                    self::assertSame($fixture['owner_id'], (int) $account->value('owner_user_id'));
+                    $external = $other->table('billmanager_accounts')->where('id', $accountId);
+                    self::assertSame(1, $external->update(['owner_user_id' => $differentOwner->id]));
+                    self::assertSame($fixture['owner_id'], (int) $account->value('owner_user_id'));
+                    try {
+                        $preparation->prepare($bundle);
+                        self::fail('A reused archive check hid a changed financial owner in a transaction with an older snapshot.');
+                    } catch (RuntimeException $error) {
+                        self::assertSame('Financial record mismatch: owner', $error->getMessage());
+                    }
+                } finally {
+                    $connection->rollBack();
+                    $other->table('billmanager_accounts')->where('id', $accountId)->update(['owner_user_id' => $fixture['owner_id']]);
+                }
+            } finally {
+                DB::purge('financial-owner-fixture');
             }
-            DB::table('billmanager_accounts')->where('owner_user_id', $differentOwner->id)->update(['owner_user_id' => $fixture['owner_id']]);
         } finally {
             $connection->disableQueryLog();
             $connection->flushQueryLog();

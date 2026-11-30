@@ -103,10 +103,12 @@ class FinancialTest extends TestCase
     {
         [$snapshot, $context] = $this->fixture();
         (new FinancialImporter)->import($snapshot, $context);
+        $reconciler = new FinancialReconciler;
+        $this->assertSame('verified', $reconciler->compare($snapshot, $context)->status);
         DB::table('billmanager_financial_records')->where('source_table', 'payments')->where('source_id', '42')->update(['amount' => '2.2345']);
         $this->expectException(\RuntimeException::class);
         $this->expectExceptionMessage('Financial record mismatch');
-        (new FinancialReconciler)->compare($snapshot, $context);
+        $reconciler->compare($snapshot, $context);
     }
 
     public function test_reconciliation_reads_large_histories_in_bounded_batches(): void
