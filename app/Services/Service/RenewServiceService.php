@@ -37,22 +37,22 @@ class RenewServiceService
 
             return;
         }
-        $restoreIspmanager = false;
+        $restoreAfterCommit = false;
         if ($service->product->server) {
             if ($service->status == Service::STATUS_SUSPENDED) {
-                $restoreIspmanager = $service->product->server->extension === 'ISPmanager';
-                if (!$restoreIspmanager) {
+                $restoreAfterCommit = in_array($server->extension, ['ISPmanager', 'Proxmox'], true);
+                if (!$restoreAfterCommit) {
                     UnsuspendJob::dispatch($service);
                 }
             } elseif ($service->status == Service::STATUS_PENDING) {
-                CreateJob::dispatch($service);
+                CreateJob::dispatchAfterCommit($service);
             }
         }
 
         $service->expires_at = $service->calculateNextDueDate();
         $service->status = Service::STATUS_ACTIVE;
         $service->save();
-        if ($restoreIspmanager) {
+        if ($restoreAfterCommit) {
             DB::afterCommit(function () use ($service): void {
                 try {
                     UnsuspendJob::dispatch($service);

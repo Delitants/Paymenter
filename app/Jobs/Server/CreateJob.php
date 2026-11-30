@@ -12,6 +12,10 @@ use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Bus\Dispatchable;
 use Illuminate\Queue\InteractsWithQueue;
 use Illuminate\Queue\SerializesModels;
+use Illuminate\Support\Facades\Bus;
+use Illuminate\Support\Facades\DB;
+use RuntimeException;
+use Throwable;
 
 class CreateJob implements ShouldQueue
 {
@@ -24,7 +28,28 @@ class CreateJob implements ShouldQueue
     /**
      * Create a new job instance.
      */
-    public function __construct(public Service $service, public $sendNotification = true) {}
+    public function __construct(public Service $service, public $sendNotification = true)
+    {
+        if ($service->product?->server?->extension === 'Proxmox') {
+            // Image import and Proxmox task polling can exceed the default job limit.
+            $this->timeout = 480;
+        }
+    }
+
+    public static function dispatchAfterCommit(Service $service): void
+    {
+        DB::afterCommit(static function () use ($service): void {
+            try {
+                Bus::dispatch(new self($service));
+            } catch (Throwable $exception) {
+                // Keep enough context to reconcile this service after the order commits.
+                $connection = config('queue.default');
+                $action = config("queue.connections.{$connection}.driver") === 'sync'
+                    ? 'Synchronous provisioning' : 'Provisioning dispatch';
+                report(new RuntimeException($action . ' failed for service ' . $service->getKey(), previous: $exception));
+            }
+        });
+    }
 
     /**
      * Execute the job.

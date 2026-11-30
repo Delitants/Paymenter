@@ -232,13 +232,13 @@ class CronJob extends Command
 
                         return;
                     }
-                    $ispmanager = $service->product->server?->extension === 'ISPmanager';
-                    if (!$ispmanager) {
+                    $afterCommit = in_array($service->product->server?->extension, ['ISPmanager', 'Proxmox'], true);
+                    if (!$afterCommit) {
                         SuspendJob::dispatch($service);
                     }
 
                     $service->update(['status' => Service::STATUS_SUSPENDED]);
-                    if ($ispmanager) {
+                    if ($afterCommit) {
                         DB::afterCommit(function () use ($service): void {
                             try {
                                 SuspendJob::dispatch($service);

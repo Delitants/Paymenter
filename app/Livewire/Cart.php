@@ -327,7 +327,7 @@ class Cart extends Component
                 } else {
                     // We'll make the service active immediately
                     if ($service->product->server) {
-                        CreateJob::dispatch($service);
+                        CreateJob::dispatchAfterCommit($service);
                     }
                     $service->status = Service::STATUS_ACTIVE;
                     $service->expires_at = $service->calculateNextDueDate();

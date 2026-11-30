@@ -679,16 +679,24 @@ class ExtensionHelper
     /**
      * Suspend server
      */
-    public static function suspendServer(Service $service, bool $queued = false)
+    public static function suspendServer(Service $service, bool $queued = false, ?string $expectedPowerBinding = null)
     {
         MigrationHold::assertAllowed($service, 'suspendServer');
+        if ($expectedPowerBinding !== null && $service->product?->server?->extension !== 'Proxmox') {
+            return false;
+        }
         $server = self::checkServer($service, 'suspendServer');
 
         self::recordAudit($service, 'extension_action', [], ['action' => 'suspend_server']);
 
         $extension = self::getExtension('server', $server->extension, $server->settings);
-        if ($queued && $server->extension === 'ISPmanager') {
-            return $extension->applyQueuedSuspension($service, true);
+        if ($queued && is_callable([$extension, 'applyQueuedSuspension'])) {
+            return $server->extension === 'Proxmox'
+                ? $extension->applyQueuedSuspension($service, true, $expectedPowerBinding)
+                : $extension->applyQueuedSuspension($service, true);
+        }
+        if ($expectedPowerBinding !== null) {
+            throw new \RuntimeException('The installed Proxmox extension cannot verify the queued guest binding');
         }
 
         return $extension->suspendServer($service, self::settingsToArray($service->product->settings), self::getServiceProperties($service));
@@ -697,16 +705,24 @@ class ExtensionHelper
     /**
      * Unsuspend server
      */
-    public static function unsuspendServer(Service $service, bool $queued = false)
+    public static function unsuspendServer(Service $service, bool $queued = false, ?string $expectedPowerBinding = null)
     {
         MigrationHold::assertAllowed($service, 'unsuspendServer');
+        if ($expectedPowerBinding !== null && $service->product?->server?->extension !== 'Proxmox') {
+            return false;
+        }
         $server = self::checkServer($service, 'unsuspendServer');
 
         self::recordAudit($service, 'extension_action', [], ['action' => 'unsuspend_server']);
 
         $extension = self::getExtension('server', $server->extension, $server->settings);
-        if ($queued && $server->extension === 'ISPmanager') {
-            return $extension->applyQueuedSuspension($service, false);
+        if ($queued && is_callable([$extension, 'applyQueuedSuspension'])) {
+            return $server->extension === 'Proxmox'
+                ? $extension->applyQueuedSuspension($service, false, $expectedPowerBinding)
+                : $extension->applyQueuedSuspension($service, false);
+        }
+        if ($expectedPowerBinding !== null) {
+            throw new \RuntimeException('The installed Proxmox extension cannot verify the queued guest binding');
         }
 
         return $extension->unsuspendServer($service, self::settingsToArray($service->product->settings), self::getServiceProperties($service));

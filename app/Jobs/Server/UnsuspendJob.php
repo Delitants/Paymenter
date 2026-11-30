@@ -12,6 +12,7 @@ use Illuminate\Foundation\Bus\Dispatchable;
 use Illuminate\Queue\InteractsWithQueue;
 use Illuminate\Queue\SerializesModels;
 use Paymenter\Extensions\Servers\ISPmanager\ISPmanager;
+use Paymenter\Extensions\Servers\Proxmox\Proxmox;
 
 class UnsuspendJob implements ShouldQueue
 {
@@ -21,13 +22,22 @@ class UnsuspendJob implements ShouldQueue
 
     public $tries = 1;
 
+    public $failOnTimeout = false;
+
+    private ?string $expectedPowerBinding = null;
+
     /**
      * Create a new job instance.
      */
     public function __construct(public Service $service)
     {
-        if ($service->product?->server?->extension === 'ISPmanager') {
+        $extension = $service->product?->server?->extension;
+        if ($extension === 'ISPmanager') {
             $this->timeout = ISPmanager::LIFECYCLE_JOB_TIMEOUT;
+        } elseif ($extension === 'Proxmox' && defined(Proxmox::class . '::LIFECYCLE_JOB_TIMEOUT')) {
+            $this->timeout = Proxmox::LIFECYCLE_JOB_TIMEOUT;
+            $this->failOnTimeout = true;
+            $this->expectedPowerBinding = Proxmox::queuedPowerBinding($service);
         }
     }
 
@@ -38,7 +48,7 @@ class UnsuspendJob implements ShouldQueue
     {
         MigrationHold::assertAllowed($this->service, 'UnsuspendJob');
         try {
-            ExtensionHelper::unsuspendServer($this->service, queued: true);
+            ExtensionHelper::unsuspendServer($this->service, queued: true, expectedPowerBinding: $this->expectedPowerBinding);
         } catch (Exception $e) {
             if ($e->getMessage() !== 'No server assigned to this product') {
                 throw $e;
