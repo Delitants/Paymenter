@@ -114,7 +114,8 @@ final class StrictProofJson
         }
         $start = $this->offset++;
         while (isset($this->bytes[$this->offset])) {
-            $char = $this->bytes[$this->offset++];
+            $this->offset += strcspn($this->bytes, '"\\', $this->offset);
+            $char = $this->bytes[$this->offset++] ?? '';
             if ($char === '\\') {
                 $this->offset++;
             } elseif ($char === '"') {

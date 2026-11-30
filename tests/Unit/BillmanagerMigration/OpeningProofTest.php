@@ -49,6 +49,22 @@ class OpeningProofTest extends TestCase
         $this->denied(fn () => SignedAttestation::verify($proof['payload'], $proof['signature'], 'account-opening-fence', $proof['trust'], new DateTimeImmutable('2026-01-01T00:00:30Z')));
     }
 
+    public function test_strict_proof_strings_preserve_escaped_boundaries(): void
+    {
+        $key = "quoted\" key\\";
+        $proof = [
+            $key => str_repeat('x', 4096) . "\"\\\n\u{1F4C4}/",
+            'nested' => ["\\\"", "\u{0000}", ''],
+            'amount' => '1.0050',
+        ];
+
+        foreach ([0, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE] as $flags) {
+            $encoded = json_encode($proof, $flags | JSON_THROW_ON_ERROR);
+            self::assertSame($proof, StrictProofJson::decode($encoded));
+            $this->denied(fn () => StrictProofJson::decode(substr($encoded, 0, -2)));
+        }
+    }
+
     public function test_private_file_identity_and_signature_purpose_are_bound(): void
     {
         self::assertTrue(class_exists(PrivateProofFile::class), 'Private opening proof reader is missing.');
