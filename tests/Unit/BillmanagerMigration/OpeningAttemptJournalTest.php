@@ -43,6 +43,38 @@ class OpeningAttemptJournalTest extends TestCase
         OpeningAttemptJournal::decodeRecords($header . "\n" . CanonicalPolicy::bytes($record) . "\n", str_repeat('a', 64), str_repeat('b', 64));
     }
 
+    public function test_growing_journal_preserves_prior_records_and_checks_the_current_suffix(): void
+    {
+        $bundle = str_repeat('a', 64);
+        $grant = str_repeat('b', 64);
+        $bytes = self::bytes();
+        $original = OpeningAttemptJournal::decodeRecords($bytes, $bundle, $grant);
+        $next = $original[1];
+        unset($next['sha256']);
+        $next['previous_sha256'] = $original[1]['sha256'];
+        $next['sequence'] = 2;
+        $next['owner_id'] = 2;
+        $appended = CanonicalPolicy::bytes($next);
+        $records = OpeningAttemptJournal::decodeRecords($bytes . $appended . "\n", $bundle, $grant);
+        self::assertSame($original, array_slice($records, 0, 2));
+        self::assertSame(hash('sha256', $appended), $records[2]['sha256']);
+        $records[1]['allocators']['credits'] = 99;
+        $next['owner_id'] = 3;
+        $replacement = CanonicalPolicy::bytes($next);
+        self::assertSame(strlen($appended), strlen($replacement));
+        $changed = OpeningAttemptJournal::decodeRecords($bytes . $replacement . "\n", $bundle, $grant);
+        self::assertSame($original, array_slice($changed, 0, 2));
+        self::assertSame(3, $changed[2]['owner_id']);
+    }
+
+    public function test_same_journal_bytes_cannot_use_another_grant(): void
+    {
+        $bundle = str_repeat('a', 64);
+        OpeningAttemptJournal::decodeRecords(self::bytes(), $bundle, str_repeat('b', 64));
+        $this->expectException(RuntimeException::class);
+        OpeningAttemptJournal::decodeRecords(self::bytes(), $bundle, str_repeat('d', 64));
+    }
+
     public static function malformed(): array
     {
         $bytes = self::bytes();
@@ -55,6 +87,7 @@ class OpeningAttemptJournalTest extends TestCase
     #[DataProvider('malformed')]
     public function test_incomplete_changed_or_unbounded_journal_is_denied(string $bytes): void
     {
+        OpeningAttemptJournal::decodeRecords(self::bytes(), str_repeat('a', 64), str_repeat('b', 64));
         $this->expectException(RuntimeException::class);
         OpeningAttemptJournal::decodeRecords($bytes, str_repeat('a', 64), str_repeat('b', 64));
     }

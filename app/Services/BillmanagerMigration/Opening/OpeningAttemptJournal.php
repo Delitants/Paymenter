@@ -9,6 +9,11 @@ use RuntimeException;
 /** The journal proves bounded allocations only; database receipts prove commits. */
 final class OpeningAttemptJournal
 {
+    private const MAX_CACHED_BYTES = 1024 * 1024;
+
+    /** @var array{bytes:string,bundle_sha256:string,grant_sha256:string,records:list<array>}|null */
+    private static ?array $lastDecodedJournal = null;
+
     public function __construct(private string $grantHash) {}
 
     public static function directory(): string
@@ -136,7 +141,19 @@ final class OpeningAttemptJournal
             throw new RuntimeException('Incomplete opening attempt journal.');
         }
         $records = [];
-        foreach (explode("\n", substr($bytes, 0, -1)) as $index => $line) {
+        $offset = 0;
+        $previous = self::$lastDecodedJournal;
+        // File custody is checked at each read. Reuse only the exact validated bytes and context.
+        if ($previous !== null && $previous['bundle_sha256'] === $bundleHash && $previous['grant_sha256'] === $grantHash &&
+            str_starts_with($bytes, $previous['bytes'])) {
+            $records = $previous['records'];
+            $offset = strlen($previous['bytes']);
+            if ($offset === strlen($bytes)) {
+                return $records;
+            }
+        }
+        foreach (explode("\n", substr($bytes, $offset, -1)) as $line) {
+            $index = count($records);
             $row = StrictProofJson::decode($line);
             $header = ['schema_version', 'purpose', 'bundle_sha256', 'grant_sha256', 'nonce'];
             $attempt = ['schema_version', 'purpose', 'bundle_sha256', 'grant_sha256', 'previous_sha256', 'sequence', 'source_account', 'owner_id', 'currency', 'allocators', 'budgets', 'created_at'];
@@ -165,6 +182,14 @@ final class OpeningAttemptJournal
                 }
             }
             $records[] = [...$row, 'sha256' => hash('sha256', $line)];
+        }
+        if (strlen($bytes) <= self::MAX_CACHED_BYTES) {
+            self::$lastDecodedJournal = [
+                'bytes' => $bytes,
+                'bundle_sha256' => $bundleHash,
+                'grant_sha256' => $grantHash,
+                'records' => $records,
+            ];
         }
 
         return $records;
