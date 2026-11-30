@@ -14,7 +14,7 @@ final class OpeningFenceReference
         if (!is_string($index) || $index === '') {
             throw new RuntimeException('V2 requires an explicit current history pointer.');
         }
-        $record = StrictProofJson::decode($graph->readPath($index, 'control')['bytes']);
+        $record = StrictProofJson::decode($graph->readPublishedPointer($index)['bytes']);
         ProofSchema::keys($record, ['schema_version', 'purpose', 'payload', 'signature', 'history']);
         if ($record['schema_version'] !== 2 || $record['purpose'] !== 'account-opening-fence-reference') {
             throw new RuntimeException('V2 cannot use a legacy current lease pointer.');

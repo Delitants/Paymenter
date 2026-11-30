@@ -58,6 +58,12 @@ final class ControlProofGraph
         return $this->load($path, $kind, []);
     }
 
+    /** @return array{bytes:string,sha256:string,device:int,inode:int} */
+    public function readPublishedPointer(string $path): array
+    {
+        return $this->load($path, 'control', [], retryPublishedPointer: true);
+    }
+
     /** @return array{bytes:int,documents:int} */
     public function usage(): array
     {
@@ -88,7 +94,7 @@ final class ControlProofGraph
         $this->historicalFiles?->assertUnchanged();
     }
 
-    private function load(string $path, string $kind, array $ancestors): array
+    private function load(string $path, string $kind, array $ancestors, bool $retryPublishedPointer = false): array
     {
         $limit = match ($kind) {
             'control' => self::CONTROL_BYTES,
@@ -100,6 +106,7 @@ final class ControlProofGraph
         }
         clearstatcache();
         $stat = @lstat($path);
+        $publicationDirectory = $retryPublishedPointer ? @lstat(dirname($path)) : false;
         foreach ($ancestors as $ancestor) {
             if (!is_string($ancestor) || $ancestor === '' || $ancestor[0] !== '/' || str_contains($ancestor, '://') || str_contains($ancestor, "\0")) {
                 throw new RuntimeException('Invalid control proof ancestry.');
@@ -114,16 +121,25 @@ final class ControlProofGraph
         // Known originals may be revalidated at a full budget. A new original
         // must fit the remaining allowance before any content is allocated.
         $readLimit = $known ? $limit : min($limit, self::TOTAL_BYTES - $this->bytes);
-        $file = $kind === 'control' && $ancestors !== [] && $this->historicalFiles !== null
-            ? $this->historicalFiles->read($path, $readLimit)
-            : PrivateProofFile::read($path, 0, $readLimit);
-        $facts = ['sha256' => $file['sha256'], 'device' => $file['device'], 'inode' => $file['inode']];
-        if ((isset($this->paths[$path]) && $this->paths[$path] !== $facts) || ($known !== null && $known !== $facts)) {
-            throw new RuntimeException('Control proof identity changed within verification.');
-        }
-        $openedIdentity = $file['device'] . ':' . $file['inode'];
-        if ($openedIdentity !== $identity) {
-            throw new RuntimeException('Control proof changed before bounded open.');
+        try {
+            $file = $kind === 'control' && $ancestors !== [] && $this->historicalFiles !== null
+                ? $this->historicalFiles->read($path, $readLimit)
+                : PrivateProofFile::read($path, 0, $readLimit);
+            $facts = ['sha256' => $file['sha256'], 'device' => $file['device'], 'inode' => $file['inode']];
+            if ((isset($this->paths[$path]) && $this->paths[$path] !== $facts) || ($known !== null && $known !== $facts)) {
+                throw new RuntimeException('Control proof identity changed within verification.');
+            }
+            $openedIdentity = $file['device'] . ':' . $file['inode'];
+            if ($openedIdentity !== $identity) {
+                throw new RuntimeException('Control proof changed before bounded open.');
+            }
+        } catch (RuntimeException $failure) {
+            if (!$retryPublishedPointer || isset($this->paths[$path]) || !self::pointerWasReplaced($path, $stat, $publicationDirectory)) {
+                throw $failure;
+            }
+
+            // A publication can overlap the first read. Verify the current pointer once more.
+            return $this->load($path, $kind, $ancestors);
         }
         if (!isset($this->documents[$openedIdentity])) {
             $this->bytes += strlen($file['bytes']);
@@ -133,5 +149,23 @@ final class ControlProofGraph
         $this->limits[$path] = min($limit, $this->limits[$path] ?? $limit);
 
         return $file;
+    }
+
+    private static function pointerWasReplaced(string $path, array|false $before, array|false $directory): bool
+    {
+        if (!$before || $before['mode'] !== 0100600 || $before['uid'] !== 0 || $before['nlink'] !== 1 ||
+            !$directory || $directory['mode'] !== 0040700 || $directory['uid'] !== 0) {
+            return false;
+        }
+
+        clearstatcache();
+        $after = @lstat($path);
+        $currentDirectory = @lstat(dirname($path));
+
+        return $after && $after['mode'] === $before['mode'] && $after['uid'] === 0 && $after['nlink'] === 1
+            && $after['dev'] === $before['dev'] && $after['ino'] !== $before['ino']
+            && $currentDirectory && $currentDirectory['mode'] === $directory['mode']
+            && $currentDirectory['uid'] === 0 && $currentDirectory['gid'] === $directory['gid']
+            && $currentDirectory['dev'] === $directory['dev'] && $currentDirectory['ino'] === $directory['ino'];
     }
 }
