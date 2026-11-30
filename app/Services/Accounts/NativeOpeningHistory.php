@@ -11,6 +11,8 @@ use RuntimeException;
 /** Immutable original receipts already present in the accepted opening. */
 final class NativeOpeningHistory
 {
+    private const OWNER_BATCH_SIZE = 128;
+
     public static function forOpening(int $ownerId, string $currency): array
     {
         $query = AccountWallet::where('user_id', $ownerId)->where('currency_code', $currency);
@@ -27,19 +29,45 @@ final class NativeOpeningHistory
 
     public static function current(int $ownerId, string $currency): array
     {
+        [$deposits, $downgrades] = self::currentQueries($currency);
+
+        return [
+            'deposit' => $deposits->where('invoices.user_id', $ownerId)->pluck('receipts.invoice_id')->map(fn ($id) => (int) $id)->all(),
+            'downgrade' => $downgrades->where('user_id', $ownerId)->pluck('id')->map(fn ($id) => (int) $id)->all(),
+        ];
+    }
+
+    /** @return array<int, array{deposit: list<int>, downgrade: list<int>}> */
+    public static function currentByOwner(array $ownerIds, string $currency): array
+    {
+        $histories = array_fill_keys($ownerIds, ['deposit' => [], 'downgrade' => []]);
+        foreach (array_chunk(array_keys($histories), self::OWNER_BATCH_SIZE) as $owners) {
+            [$deposits, $downgrades] = self::currentQueries($currency);
+            foreach ($deposits->whereIn('invoices.user_id', $owners)->get(['invoices.user_id', 'receipts.invoice_id']) as $receipt) {
+                $histories[(int) $receipt->user_id]['deposit'][] = (int) $receipt->invoice_id;
+            }
+            foreach ($downgrades->whereIn('user_id', $owners)->toBase()->get(['user_id', 'id']) as $receipt) {
+                $histories[(int) $receipt->user_id]['downgrade'][] = (int) $receipt->id;
+            }
+        }
+
+        return $histories;
+    }
+
+    private static function currentQueries(string $currency): array
+    {
         $table = (new InvoicePaidProcessing)->getTable();
 
         $deposits = DB::table($table . ' as receipts')->join('invoices', 'invoices.id', '=', 'receipts.invoice_id')
-            ->where('invoices.user_id', $ownerId)->where('invoices.currency_code', $currency)->where('receipts.origin', 'native')
+            ->where('invoices.currency_code', $currency)->where('receipts.origin', 'native')
             ->whereNotNull('receipts.processed_at')->orderBy('receipts.invoice_id');
-        $downgrades = AccountDowngradeReceipt::where('user_id', $ownerId)->where('currency_code', $currency)->orderBy('id');
+        $downgrades = AccountDowngradeReceipt::where('currency_code', $currency)->orderBy('id');
         if (DB::transactionLevel() > 0) {
             $deposits->lockForUpdate();
             $downgrades->lockForUpdate();
         }
 
-        return ['deposit' => $deposits->pluck('receipts.invoice_id')->map(fn ($id) => (int) $id)->all(),
-            'downgrade' => $downgrades->pluck('id')->map(fn ($id) => (int) $id)->all()];
+        return [$deposits, $downgrades];
     }
 
     private static function stored(AccountWallet $wallet): array

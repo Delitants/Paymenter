@@ -2,6 +2,7 @@
 
 namespace Tests\Feature\BillmanagerMigration;
 
+use App\Models\Service;
 use App\Models\User;
 use App\Services\BillmanagerMigration\Opening\CanonicalPolicy;
 use App\Services\BillmanagerMigration\Opening\OpeningBackupVerifier;
@@ -121,6 +122,74 @@ class OpeningPreparationTest extends TestCase
 
         self::assertSame(hash('sha256', CanonicalPolicy::bytes($archive)), $report['accounts'][0]['archive_fingerprint']);
         self::assertSame([], array_values($repeatedArchiveReads), 'Preparation reread the customer archives already verified in the preview.');
+    }
+
+    public function test_preparation_batches_locked_receipt_exclusions_by_owner(): void
+    {
+        $tables = ['accounts' => [], 'users' => [], 'subaccounts' => []];
+        foreach (range(1, 3) as $number) {
+            $account = (string) (10 + $number);
+            $tables['accounts'][] = ['id' => $account];
+            $tables['users'][] = [
+                'id' => (string) (20 + $number), 'account' => $account, 'enabled' => 'on', 'level' => '16',
+                'email' => "opening-$number@example.invalid", 'last_login' => '2025-01-01 00:00:00',
+            ];
+            $tables['subaccounts'][] = [
+                'id' => (string) (30 + $number), 'account' => $account, 'currency' => '1', 'balance' => '12.3450',
+                'creditlimit' => '0.0000', 'allowpostpaid' => 'off', 'active' => 'on',
+            ];
+        }
+        $fixture = MigrationFixture::input($tables);
+        [$first, $second, $empty] = array_column($fixture['input']['scope'], 'owner_id');
+        $deposit = static function (int $owner, string $currency = 'USD', string $origin = 'native', bool $processed = true): int {
+            $invoice = DB::table('invoices')->insertGetId(['user_id' => $owner, 'currency_code' => $currency, 'status' => 'paid']);
+            DB::table('invoice_paid_processings')->insert([
+                'invoice_id' => $invoice, 'origin' => $origin, 'processed_at' => $processed ? now() : null,
+            ]);
+
+            return $invoice;
+        };
+        $product = $this->createProduct(['server_id' => null, 'stock' => null]);
+        $downgrade = static function (int $owner) use ($product): int {
+            $plan = ['product_id' => $product->product->id, 'plan_id' => $product->plan->id];
+            $service = Service::factory()->createQuietly([...$plan, 'user_id' => $owner, 'status' => 'active']);
+            $upgrade = DB::table('service_upgrades')->insertGetId([...$plan, 'service_id' => $service->id, 'status' => 'completed']);
+
+            return DB::table('account_downgrade_receipts')->insertGetId([
+                'service_upgrade_id' => $upgrade, 'user_id' => $owner, 'currency_code' => 'USD',
+                'principal' => '1.0000', 'proof' => '{}', 'provider_state' => 'unneeded',
+            ]);
+        };
+        $firstDeposit = $deposit($first);
+        $secondDeposit = $deposit($second);
+        $deposit($first, 'EUR');
+        $deposit($first, origin: 'legacy');
+        $deposit($second, processed: false);
+        $laterDeposit = $deposit($first);
+        $secondDowngrade = $downgrade($second);
+        $firstDowngrade = $downgrade($first);
+        $laterDowngrade = $downgrade($second);
+        $bundle = OpeningBundle::load($fixture['path']);
+        DB::enableQueryLog();
+        try {
+            $report = DB::transaction(fn () => (new OpeningPreparation)->prepare($bundle));
+            $receiptQueries = array_filter(array_column(DB::getQueryLog(), 'query'), static fn ($sql) => preg_match(
+                '/^select .* from [`"](?:invoice_paid_processings|account_downgrade_receipts)[`"]/i', $sql
+            ));
+        } finally {
+            DB::disableQueryLog();
+            DB::flushQueryLog();
+        }
+
+        self::assertSame([
+            $first => ['deposit' => [$firstDeposit, $laterDeposit], 'downgrade' => [$firstDowngrade]],
+            $second => ['deposit' => [$secondDeposit], 'downgrade' => [$secondDowngrade, $laterDowngrade]],
+            $empty => ['deposit' => [], 'downgrade' => []],
+        ], array_column($report['accounts'], 'receipt_exclusions', 'owner_id'));
+        self::assertCount(2, $receiptQueries, 'One query per receipt type covers all owners in the currency.');
+        foreach ($receiptQueries as $query) {
+            self::assertStringEndsWith('for update', strtolower($query));
+        }
     }
 
     public function test_activity_eligibility_keeps_a_disabled_source_owner_held(): void

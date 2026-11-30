@@ -113,6 +113,14 @@ final class OpeningPreparation
         $accounts = [];
         $counts = ['candidate' => 0, 'blocked' => 0, 'excluded' => 0];
         $holdFingerprint = self::holdFingerprint();
+        $ownersByCurrency = [];
+        foreach ($preview['entries'] as $row) {
+            $ownersByCurrency[$row['currency']][] = $row['owner_user_id'];
+        }
+        $receiptExclusions = [];
+        foreach ($ownersByCurrency as $currency => $owners) {
+            $receiptExclusions[$currency] = NativeOpeningHistory::currentByOwner($owners, $currency);
+        }
         foreach ($preview['entries'] as $row) {
             $users = $usersByAccount[$row['source_account_id']] ?? [];
             $expectedScope[] = ['source_account' => $row['source_account_id'], 'owner_id' => $row['owner_user_id'], 'members' => $row['member_user_ids'], 'currency' => $row['currency'],
@@ -160,7 +168,7 @@ final class OpeningPreparation
             $accounts[] = [...end($expectedScope), 'source_system' => 'billmanager:' . $data['source_identity'], 'member_mappings' => $memberMappings, 'effective_opening' => $effective->exact(),
                 'rounding_delta' => $effective->subtract($source)->exact(), 'limit_exact' => $limit->exact(), 'disposition' => $disposition, 'blocked_reasons' => $reasons,
                 'archive_fingerprint' => hash('sha256', CanonicalPolicy::bytes($archive)), 'hold_fingerprint' => $holdFingerprint,
-                'receipt_exclusions' => NativeOpeningHistory::current($row['owner_user_id'], $row['currency'])];
+                'receipt_exclusions' => $receiptExclusions[$row['currency']][$row['owner_user_id']]];
         }
         if ($expectedScope !== $bundle->accounts()) {
             throw new RuntimeException('Opening scope or reason acknowledgements changed.');
