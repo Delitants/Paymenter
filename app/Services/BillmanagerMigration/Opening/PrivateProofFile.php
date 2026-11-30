@@ -6,6 +6,12 @@ use RuntimeException;
 
 final class PrivateProofFile
 {
+    private const BUFFERED_DIGEST_MIN_BYTES = 1024 * 1024;
+
+    private const BUFFERED_DIGEST_MAX_BYTES = 96 * 1024 * 1024;
+
+    private const BUFFERED_DIGEST_RESERVED_BYTES = 32 * 1024 * 1024;
+
     /** @return array{bytes:string,sha256:string,device:int,inode:int} */
     public static function read(string $path, int $ownerUid, ?int $maxBytes = null): array
     {
@@ -23,6 +29,19 @@ final class PrivateProofFile
     public static function fingerprint(string $path, int $ownerUid, ?int $maxBytes = null): array
     {
         return self::inspect($path, $ownerUid, static function ($file, int $size): array {
+            if ($size >= self::BUFFERED_DIGEST_MIN_BYTES && $size <= self::BUFFERED_DIGEST_MAX_BYTES && function_exists('openssl_digest')) {
+                $limit = ini_parse_quantity(ini_get('memory_limit') ?: '0');
+                if ($limit === -1 || $size <= $limit - memory_get_usage(true) - self::BUFFERED_DIGEST_RESERVED_BYTES) {
+                    // Hash the original descriptor while retaining the same file checks below.
+                    $bytes = stream_get_contents($file, $size);
+                    if ($bytes === false || strlen($bytes) !== $size) {
+                        throw new RuntimeException('Incomplete private proof.');
+                    }
+                    $digest = openssl_digest($bytes, 'sha256');
+
+                    return ['sha256' => $digest === false ? hash('sha256', $bytes) : $digest];
+                }
+            }
             $hash = hash_init('sha256');
             if (hash_update_stream($hash, $file, $size) !== $size) {
                 throw new RuntimeException('Incomplete private proof.');
