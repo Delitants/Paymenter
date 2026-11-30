@@ -6,6 +6,34 @@ use RuntimeException;
 
 final class OpeningReportFile
 {
+    public static function openingExport(string $purpose, string $bundleHash, array $result, array $rows, bool $sharedJournal): array
+    {
+        if ($sharedJournal) {
+            // The leading batch row carries the journal for every receipt.
+            $attempts = $rows[0]['attempts'] ?? null;
+            if (!is_array($attempts)) {
+                throw new RuntimeException('An opening export requires its verified attempt journal.');
+            }
+            foreach ($rows as $index => $row) {
+                if ($index === 0) {
+                    continue;
+                }
+                if (($row['attempts'] ?? null) !== $attempts) {
+                    throw new RuntimeException('Opening receipt journals differ within the export.');
+                }
+                unset($rows[$index]['attempts']);
+            }
+        }
+
+        return [
+            'schema_version' => $sharedJournal ? 2 : 1,
+            'purpose' => $purpose,
+            'bundle_sha256' => $bundleHash,
+            'result' => $result,
+            'committed_rows' => $rows,
+        ];
+    }
+
     public static function write(string $path, array $report): void
     {
         if ($path === '' || $path[0] !== '/' || str_contains($path, '://') || str_contains($path, "\0") || realpath(dirname($path)) !== dirname($path) ||

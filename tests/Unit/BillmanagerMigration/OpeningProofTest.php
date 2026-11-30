@@ -4,6 +4,7 @@ namespace Tests\Unit\BillmanagerMigration;
 
 use App\Services\BillmanagerMigration\Opening\CanonicalPolicy;
 use App\Services\BillmanagerMigration\Opening\OpeningProcessContext;
+use App\Services\BillmanagerMigration\Opening\OpeningReportFile;
 use App\Services\BillmanagerMigration\Opening\PrivateProofFile;
 use App\Services\BillmanagerMigration\Opening\ReleaseVerifier;
 use App\Services\BillmanagerMigration\Opening\SignedAttestation;
@@ -63,6 +64,28 @@ class OpeningProofTest extends TestCase
             self::assertSame($proof, StrictProofJson::decode($encoded));
             $this->denied(fn () => StrictProofJson::decode(substr($encoded, 0, -2)));
         }
+    }
+
+    public function test_opening_export_can_share_its_complete_journal(): void
+    {
+        $bundle = str_repeat('f', 64);
+        $purpose = 'inactive-opening-verification-export';
+        $journal = [['sequence' => 2, 'source_account' => '41'], ['sequence' => 3, 'source_account' => '42']];
+        $batch = ['receipt_row' => null, 'attempts' => $journal];
+        $first = ['receipt_row' => ['id' => 1]];
+        $second = ['receipt_row' => ['id' => 2]];
+        $rows = [$batch, $first + ['attempts' => $journal], $second + ['attempts' => $journal]];
+        $result = ['status' => 'sealed', 'expected' => 2, 'committed' => 2, 'sealed' => true];
+
+        $legacy = OpeningReportFile::openingExport($purpose, $bundle, $result, $rows, false);
+        self::assertSame(1, $legacy['schema_version']);
+        self::assertSame($rows, $legacy['committed_rows']);
+
+        $compact = OpeningReportFile::openingExport($purpose, $bundle, $result, $rows, true);
+        self::assertSame(array_replace($legacy, ['schema_version' => 2, 'committed_rows' => [$batch, $first, $second]]), $compact);
+
+        $rows[2]['attempts'] = [];
+        $this->denied(fn () => OpeningReportFile::openingExport($purpose, $bundle, $result, $rows, true));
     }
 
     public function test_private_file_identity_and_signature_purpose_are_bound(): void

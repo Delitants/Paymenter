@@ -27,8 +27,14 @@ final class ApplyBillmanagerOpenings extends Command
             $bundle = OpeningBundle::load($this->argument('bundle'));
             $result = (new OpeningBatchOperator)->apply($bundle, $this->option('approval'), $this->option('signature'));
             $batch = AccountOpeningBatch::where('bundle_sha256', $bundle->digest())->sole();
-            OpeningReportFile::write($this->option('report'), ['schema_version' => 1, 'purpose' => 'inactive-opening-receipt-export', 'bundle_sha256' => $bundle->digest(),
-                'result' => $result, 'committed_rows' => OpeningReceiptVerifier::committedRows($bundle, $batch)]);
+            $report = OpeningReportFile::openingExport(
+                'inactive-opening-receipt-export',
+                $bundle->digest(),
+                $result,
+                OpeningReceiptVerifier::committedRows($bundle, $batch),
+                $bundle->eligibilityCutoffField() === 'activity_cutoff',
+            );
+            OpeningReportFile::write($this->option('report'), $report);
             $this->line(json_encode($result, JSON_THROW_ON_ERROR));
 
             return self::SUCCESS;

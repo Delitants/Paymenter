@@ -26,8 +26,14 @@ final class VerifyBillmanagerOpenings extends Command
             }
             $batch = AccountOpeningBatch::where('bundle_sha256', $bundle->digest())->sole();
             $result = (new OpeningReceiptVerifier)->verify($bundle, $batch);
-            OpeningReportFile::write($path, ['schema_version' => 1, 'purpose' => 'inactive-opening-verification-export', 'bundle_sha256' => $bundle->digest(),
-                'result' => $result, 'committed_rows' => OpeningReceiptVerifier::committedRows($bundle, $batch)]);
+            $report = OpeningReportFile::openingExport(
+                'inactive-opening-verification-export',
+                $bundle->digest(),
+                $result,
+                OpeningReceiptVerifier::committedRows($bundle, $batch),
+                $bundle->eligibilityCutoffField() === 'activity_cutoff',
+            );
+            OpeningReportFile::write($path, $report);
             $this->line(json_encode($result, JSON_THROW_ON_ERROR));
 
             return self::SUCCESS;
