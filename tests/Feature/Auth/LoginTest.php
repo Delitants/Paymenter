@@ -3,6 +3,7 @@
 namespace Tests\Feature\Auth;
 
 use App\Livewire\Auth\Login;
+use App\Models\Setting;
 use App\Models\User;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Hash;
@@ -62,33 +63,50 @@ class LoginTest extends TestCase
      */
     public function test_cant_login_with_captcha_enabled()
     {
+        $verificationUrl = 'https://www.google.com/recaptcha/api/siteverify';
+        Http::preventStrayRequests();
         Http::fake([
-            'https://www.google.com/recaptcha/api/siteverify' => Http::response(['success' => false]),
+            $verificationUrl => Http::response(['success' => false]),
         ]);
-        // Use captcha 6Lfi6dkkAAAAAMoS7Ya74nsiIQv840dQpPdDIYqT and 6Lfi6dkkAAAAAEdMgMWZB0VqTh6lpeBHYoxff78n
-        config([
-            'settings.captcha' => 'recaptcha-v3',
-            'settings.captcha_site_key' => '6Lfi6dkkAAAAAMoS7Ya74nsiIQv840dQpPdDIYqT',
-            'settings.captcha_secret' => '6Lfi6dkkAAAAAEdMgMWZB0VqTh6lpeBHYoxff78n',
+        $settings = [
+            'captcha' => 'recaptcha-v3',
+            'captcha_site_key' => 'synthetic-site-key',
+            'captcha_secret' => 'synthetic-secret',
+        ];
+        // Livewire request termination can reload global settings from the database.
+        foreach ($settings as $key => $value) {
+            Setting::updateOrCreate(
+                ['key' => $key, 'settingable_type' => null, 'settingable_id' => null],
+                ['value' => $value],
+            );
+        }
+        config(['settings' => array_replace(collect(config('settings'))->all(), $settings)]);
+
+        $password = 'synthetic-login-password';
+        $user = User::factory()->create([
+            'email' => 'captcha@example.invalid',
+            'password' => Hash::make($password),
         ]);
 
         Livewire::test(Login::class)
-            ->set('email', 'test@paymenter.org')
-            ->set('password', 'password')
+            ->set('email', $user->email)
+            ->set('password', $password)
             ->set('captcha', 'wrong')
             ->call('submit')
             ->assertHasErrors('captcha');
 
         $this->assertGuest();
+        Http::assertSent(fn ($request) => $request->url() === $verificationUrl && $request['response'] === 'wrong');
+        $requests = Http::recorded()->count();
 
-        // Test without captcha
         Livewire::test(Login::class)
-            ->set('email', 'test@paymenter.org')
-            ->set('password', 'password')
+            ->set('email', $user->email)
+            ->set('password', $password)
             ->call('submit')
             ->assertHasErrors('captcha');
 
         $this->assertGuest();
+        Http::assertSentCount($requests);
     }
 
     /**
