@@ -87,6 +87,58 @@ class OpeningPreparationTest extends TestCase
         self::assertSame($before, (new OpeningTargetState)->capture());
     }
 
+    public function test_explicitly_retained_account_stays_blocked_during_activity_opening(): void
+    {
+        $tables = MigrationFixture::olderService();
+        $tables['accounts'] = [['id' => '10'], ['id' => '30']];
+        $tables['users'][] = ['id' => '31', 'account' => '30', 'enabled' => 'on', 'level' => '16',
+            'email' => 'candidate@example.invalid', 'realname' => 'Synthetic Candidate', 'last_login' => '2025-01-01 00:00:00'];
+        $tables['items'][] = ['id' => '40', 'account' => '30', 'status' => '2', 'createdate' => '2019-01-01 00:00:00'];
+        $tables['subaccounts'] = [
+            ['id' => '51', 'account' => '10', 'currency' => '1', 'balance' => '12.3450', 'creditlimit' => '15.0000', 'allowpostpaid' => 'off', 'active' => 'on'],
+            ['id' => '52', 'account' => '30', 'currency' => '1', 'balance' => '5.0000', 'creditlimit' => '0.0000', 'allowpostpaid' => 'off', 'active' => 'on'],
+        ];
+        $fixture = MigrationFixture::input($tables, activityCutoff: '2022-01-01 00:00:00');
+        $before = (new OpeningTargetState)->capture();
+        $original = (new OpeningPreparation)->prepare(OpeningBundle::load($fixture['path']));
+        self::assertSame(2, $original['counts']['candidate']);
+
+        $this->retainInPolicy($fixture, ['10']);
+        $report = (new OpeningPreparation)->prepare(OpeningBundle::load($fixture['path']));
+        $accounts = array_column($report['accounts'], null, 'source_account');
+        self::assertSame(['candidate' => 1, 'blocked' => 1, 'excluded' => 0], $report['counts']);
+        self::assertSame('candidate', $accounts['30']['disposition']);
+        self::assertSame('blocked', $accounts['10']['disposition']);
+        self::assertSame(['owner_retained_on_source'], $accounts['10']['blocked_reasons']);
+        self::assertSame('12.3450', $accounts['10']['opening']);
+        self::assertSame('15.0000', $accounts['10']['limit_exact']);
+        self::assertNotSame($original['policy_sha256'], $report['policy_sha256']);
+        self::assertSame($before, (new OpeningTargetState)->capture());
+    }
+
+    public function test_retention_requires_unique_activity_account_ids_from_the_frozen_snapshot(): void
+    {
+        $fixture = MigrationFixture::input(MigrationFixture::olderService(), activityCutoff: '2022-01-01 00:00:00');
+        foreach ([['999'], ['10', '10'], [10], ['010'], (object) ['0' => '10']] as $invalid) {
+            $this->retainInPolicy($fixture, $invalid);
+            $this->denied(fn () => (new OpeningPreparation)->prepare(OpeningBundle::load($fixture['path'])));
+        }
+        $legacy = MigrationFixture::input();
+        $this->retainInPolicy($legacy, ['10']);
+        $this->denied(fn () => OpeningBundle::load($legacy['path']));
+    }
+
+    private function retainInPolicy(array $fixture, mixed $ids): void
+    {
+        $input = $fixture['input'];
+        $path = $input['references']['policy']['path'];
+        $policy = json_decode(file_get_contents($path), true, flags: JSON_THROW_ON_ERROR);
+        $policy['retained_source_account_ids'] = $ids;
+        ProofFactory::write($path, json_encode($policy, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES));
+        $input['references']['policy']['sha256'] = hash_file('sha256', $path);
+        MigrationFixture::writeInput($fixture['path'], $input);
+    }
+
     public function test_preparation_reuses_verified_original_customer_archive_rows(): void
     {
         $cutoff = '2022-01-01 00:00:00';

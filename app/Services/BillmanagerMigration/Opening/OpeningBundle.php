@@ -267,8 +267,11 @@ final class OpeningBundle
 
     public function policy(): array
     {
-        $policy = StrictProofJson::decode(PrivateProofFile::read($this->reference('policy'), 0)['bytes']);
-        ProofSchema::keys($policy, ['schema_version', 'purpose', 'inactive_only', 'credit_limit_policy', 'rounding', 'shared_access', 'currencies', 'reviewed_reasons']);
+        $bytes = PrivateProofFile::read($this->reference('policy'), 0)['bytes'];
+        $policy = StrictProofJson::decode($bytes);
+        $hasRetention = array_key_exists('retained_source_account_ids', $policy);
+        ProofSchema::keys($policy, ['schema_version', 'purpose', 'inactive_only', 'credit_limit_policy', 'rounding', 'shared_access', 'currencies', 'reviewed_reasons',
+            ...($hasRetention ? ['retained_source_account_ids'] : [])]);
         if ($policy['schema_version'] !== 1 || $policy['purpose'] !== 'inactive-opening-policy' || $policy['inactive_only'] !== true || $policy['credit_limit_policy'] !== 'preserve' ||
             $policy['rounding'] !== 'positive_half_up_cents_debt_exact_four' || $policy['shared_access'] !== 'owner_spend_members_read_only' ||
             !is_array($policy['currencies']) || !array_is_list($policy['currencies']) || !$policy['currencies'] || !is_array($policy['reviewed_reasons']) || !array_is_list($policy['reviewed_reasons']) ||
@@ -278,6 +281,19 @@ final class OpeningBundle
         foreach ($policy['currencies'] as $code) {
             if (!is_string($code) || !preg_match('/^[A-Z]{3}$/D', $code)) {
                 throw new RuntimeException('Invalid policy currency.');
+            }
+        }
+        if ($hasRetention) {
+            $ids = json_decode($bytes, flags: JSON_THROW_ON_ERROR)->retained_source_account_ids;
+            if ($this->eligibilityCutoffField() !== 'activity_cutoff' || !is_array($ids)) {
+                throw new RuntimeException('Retained source accounts require a list in an activity opening policy.');
+            }
+            $seen = [];
+            foreach ($ids as $id) {
+                if (!is_string($id) || !preg_match('/^[1-9][0-9]*$/D', $id) || isset($seen[$id])) {
+                    throw new RuntimeException('Retained source accounts must be unique source identifiers.');
+                }
+                $seen[$id] = true;
             }
         }
         if ($this->executable() && $this->data['policy_sha256'] !== hash('sha256', CanonicalPolicy::bytes($policy))) {

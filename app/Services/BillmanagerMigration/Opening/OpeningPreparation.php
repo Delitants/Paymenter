@@ -102,13 +102,19 @@ final class OpeningPreparation
 
             return $values;
         };
+        $sourceAccounts = array_map('strval', array_column($snapshot->rows('accounts'), 'id'));
         if ($population['schema_version'] !== ($activity ? 2 : 1) || $population['purpose'] !== 'opening-population-review' || $population['source_identity'] !== $snapshot->sourceHost() ||
             $population['snapshot_sha256'] !== $snapshot->checksum() || $population['activation_cutoff'] !== $data['activation_cutoff'] ||
             ($activity && $population['activity_cutoff'] !== $data[$cutoffField]) ||
-            $sorted($population['selected_account_ids']) !== $sorted(array_map('strval', array_column($snapshot->rows('accounts'), 'id'))) ||
+            $sorted($population['selected_account_ids']) !== $sorted($sourceAccounts) ||
             $sorted($population['eligible_account_ids']) !== $sorted($eligibleAccounts) || $sorted($population['eligible_source_user_ids']) !== $sorted($eligibleUsers)) {
             throw new RuntimeException('Complete frozen source population requires reconciliation.');
         }
+        $retained = $policy['retained_source_account_ids'] ?? [];
+        if (array_diff($retained, $sourceAccounts)) {
+            throw new RuntimeException('A retained source account is outside the frozen snapshot.');
+        }
+        $retained = array_fill_keys($retained, true);
         $expectedScope = [];
         $accounts = [];
         $counts = ['candidate' => 0, 'blocked' => 0, 'excluded' => 0];
@@ -126,6 +132,9 @@ final class OpeningPreparation
             $expectedScope[] = ['source_account' => $row['source_account_id'], 'owner_id' => $row['owner_user_id'], 'members' => $row['member_user_ids'], 'currency' => $row['currency'],
                 'opening' => $row['exact_amount'], 'limit' => $row['credit_limit'], 'reviewed_reasons' => $row['review_reasons']];
             $reasons = array_values(array_diff($row['review_reasons'], $policy['reviewed_reasons']));
+            if (isset($retained[$row['source_account_id']])) {
+                $reasons[] = 'owner_retained_on_source';
+            }
             if (!$activity) {
                 $ownerRecent = false;
                 foreach ($users as $user) {
