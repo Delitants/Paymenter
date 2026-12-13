@@ -26,6 +26,7 @@ use Filament\Schemas\Components\Grid;
 use Filament\Schemas\Schema;
 use Filament\Tables\Columns\TextColumn;
 use Filament\Tables\Table;
+use Illuminate\Database\Eloquent\Builder;
 
 class IpPoolResource extends Resource
 {
@@ -160,6 +161,17 @@ class IpPoolResource extends Resource
     public static function table(Table $table): Table
     {
         return $table
+            ->searchable([
+                function (Builder $query, string $search): Builder {
+                    if (filter_var($search, FILTER_VALIDATE_IP) === false) {
+                        return $query;
+                    }
+
+                    $addresses = array_unique([$search, inet_ntop(inet_pton($search))]);
+
+                    return $query->whereHas('ipAddresses', fn (Builder $addressesQuery): Builder => $addressesQuery->whereIn('ip_address', $addresses));
+                },
+            ])
             ->columns([
                 TextColumn::make('network_address')
                     ->label('Network')
