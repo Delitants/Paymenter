@@ -11,6 +11,10 @@ return new class extends Migration
      */
     public function up(): void
     {
+        if (Schema::hasColumn('ip_addresses', 'hostname')) {
+            return;
+        }
+
         Schema::table('ip_addresses', function (Blueprint $table) {
             $table->string('hostname')->nullable()->after('ip_address');
         });
@@ -21,6 +25,10 @@ return new class extends Migration
      */
     public function down(): void
     {
+        if (!Schema::hasColumn('ip_addresses', 'hostname')) {
+            return;
+        }
+
         Schema::table('ip_addresses', function (Blueprint $table) {
             $table->dropColumn('hostname');
         });
